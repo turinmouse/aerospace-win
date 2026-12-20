@@ -8,8 +8,9 @@ use std::thread;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HDC,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW,
+    MonitorFromWindow, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -17,10 +18,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindow,
     GetWindowLongW, IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage,
     RegisterClassW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
-    GWL_EXSTYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MSG, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_APP, WM_DESTROY, WM_TIMER,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MSG,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_APP, WM_DESTROY,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
 
 const WM_BORDER_SYNC: u32 = WM_APP + 10;
@@ -264,6 +265,11 @@ unsafe fn sync_border_window(overlay: HWND, state: &mut BorderThreadState) {
         return;
     }
 
+    if !desired.config.show_in_fullscreen && is_window_native_fullscreen(target, rect) {
+        hide(state);
+        return;
+    }
+
     let target_is_topmost = (GetWindowLongW(target, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
     let dpi = GetDpiForWindow(target);
     let dpi_scale = if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 };
@@ -502,4 +508,58 @@ fn sd_rounded_box(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
     let ox = qx.max(0.0);
     let oy = qy.max(0.0);
     (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+unsafe fn is_window_native_fullscreen(hwnd: HWND, win_rect: Rect) -> bool {
+    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if hmon.is_invalid() {
+        return false;
+    }
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        return false;
+    }
+    let mon_rect = Rect::new(
+        mi.rcMonitor.left as f64,
+        mi.rcMonitor.top as f64,
+        (mi.rcMonitor.right - mi.rcMonitor.left) as f64,
+        (mi.rcMonitor.bottom - mi.rcMonitor.top) as f64,
+    );
+    let work_rect = Rect::new(
+        mi.rcWork.left as f64,
+        mi.rcWork.top as f64,
+        (mi.rcWork.right - mi.rcWork.left) as f64,
+        (mi.rcWork.bottom - mi.rcWork.top) as f64,
+    );
+    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+    let has_thickframe = (style & WS_THICKFRAME.0) != 0;
+    is_rect_native_fullscreen(win_rect, mon_rect, work_rect, has_thickframe)
+}
+
+/// Detects native OS / browser HTML5 / F11 fullscreen windows covering the entire monitor.
+/// When a taskbar is visible (`mon_rect != work_rect`), any window covering `mon_rect` (including
+/// the taskbar band) is fullscreen; when taskbar is auto-hidden (`mon_rect == work_rect`), requires
+/// borderless fullscreen (`!has_thickframe`).
+pub fn is_rect_native_fullscreen(
+    win: Rect,
+    mon: Rect,
+    work: Rect,
+    has_thickframe: bool,
+) -> bool {
+    const TOL: f64 = 2.0;
+    let covers_monitor = win.min_x() <= mon.min_x() + TOL
+        && win.min_y() <= mon.min_y() + TOL
+        && win.max_x() >= mon.max_x() - TOL
+        && win.max_y() >= mon.max_y() - TOL;
+    if !covers_monitor {
+        return false;
+    }
+    let taskbar_visible = (mon.min_x() - work.min_x()).abs() > TOL
+        || (mon.min_y() - work.min_y()).abs() > TOL
+        || (mon.max_x() - work.max_x()).abs() > TOL
+        || (mon.max_y() - work.max_y()).abs() > TOL;
+    taskbar_visible || !has_thickframe
 }

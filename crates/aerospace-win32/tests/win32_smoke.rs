@@ -1,6 +1,6 @@
 use aerospace_core::keys::KeyCode;
-use aerospace_core::model::Point;
-use aerospace_win32::border::render_rounded_border_bgra;
+use aerospace_core::model::{Point, Rect};
+use aerospace_win32::border::{is_rect_native_fullscreen, render_rounded_border_bgra};
 use aerospace_win32::cursor_trail::{
     render_kitty_quad_bgra, render_kitty_quad_into_u32, KittyCursorTrail,
 };
@@ -48,6 +48,17 @@ fn rounded_border_renderer_is_hollow_and_colored() {
     assert_eq!(bgra[edge + 1], 0x82);
     assert_eq!(bgra[edge + 2], 0x3B);
     assert_eq!(bgra[edge + 3], 255);
+
+    // Native fullscreen detection (HTML5 video / F11 covers full monitor including taskbar).
+    let mon = Rect::new(0.0, 0.0, 3840.0, 2160.0);
+    let work = Rect::new(0.0, 48.0, 3840.0, 2112.0);
+    // Single tiled window filling work area (below taskbar) is NOT native fullscreen.
+    assert!(!is_rect_native_fullscreen(work, mon, work, true));
+    // Browser HTML5 / F11 video fullscreen covers full monitor (including taskbar).
+    assert!(is_rect_native_fullscreen(mon, mon, work, true));
+    // Auto-hidden taskbar (work == mon): normal resizable tiled window is not fullscreen, borderless is.
+    assert!(!is_rect_native_fullscreen(mon, mon, mon, true));
+    assert!(is_rect_native_fullscreen(mon, mon, mon, false));
 }
 
 #[test]
