@@ -1,0 +1,103 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.20.0-win.1). Leave empty to use Cargo.toml version.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif ("${{ inputs.tag }}" -ne "") {
+            $tag = "${{ inputs.tag }}"
+          } else {
+            $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+            $tag = "v$ver"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Release tag: $tag"
+
+      - name: Setup mise
+        uses: jdx/mise-action@v2
+        with:
+          install: true
+
+      - name: Install GNU Rust toolchain matching mise.toml
+        run: |
+          mise exec -- rustup toolchain install 1.98.1-x86_64-pc-windows-gnu --profile minimal --component clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests and lints
+        run: |
+          mise run test
+          mise run clippy
+          mise run verify-configs
+
+      - name: Build release binaries
+        run: mise run release
+
+      - name: Package release assets
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $dist = "dist"
+          $stage = "$dist/aerospace-win-$tag-x86_64-windows"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item "target/release/aerospace-win.exe" "$stage/"
+          Copy-Item "target/release/aerospace.exe" "$stage/"
+          Copy-Item "crates/aerospace-core/src/default-config.toml" "$stage/"
+          Copy-Item "README.md" "$stage/"
+          Copy-Item "LICENSE" "$stage/"
+
+          $zipPath = "$dist/aerospace-win-$tag-x86_64-windows.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
+
+          Copy-Item "target/release/aerospace-win.exe" "$dist/aerospace-win.exe"
+          Copy-Item "target/release/aerospace.exe" "$dist/aerospace.exe"
+
+          $files = @(
+            "$dist/aerospace-win-$tag-x86_64-windows.zip",
+            "$dist/aerospace-win.exe",
+            "$dist/aerospace.exe"
+          )
+          $sums = foreach ($f in $files) {
+            $h = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $(Split-Path -Leaf $f)"
+          }
+          $sums | Set-Content -Path "$dist/SHA256SUMS.txt" -Encoding utf8NoBOM
+          Get-Content "$dist/SHA256SUMS.txt"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: aerospace-win ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/aerospace-win-${{ steps.meta.outputs.tag }}-x86_64-windows.zip
+            dist/aerospace-win.exe
+            dist/aerospace.exe
+            dist/SHA256SUMS.txt
