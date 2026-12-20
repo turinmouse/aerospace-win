@@ -1,0 +1,449 @@
+use aerospace_core::model::{Point, Rect, WindowId};
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::mem::size_of;
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWMWA_TRANSITIONS_FORCEDISABLED,
+};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FlashWindowEx, GetAncestor,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, PostMessageW, SetCursorPos, SetForegroundWindow, SetWindowPos,
+    ShowWindow, ASFW_ANY, FLASHWINFO, FLASHW_STOP, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
+    WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
+};
+
+#[derive(Debug, Clone)]
+pub struct OsWindowInfo {
+    pub id: WindowId,
+    pub title: String,
+    pub class_name: String,
+    pub app_bundle_id: String,
+    pub app_name: String,
+    pub app_pid: i32,
+    pub app_exec_path: String,
+    pub rect: Rect,
+    pub is_minimized: bool,
+    pub is_floating_heuristic: bool,
+}
+
+const IGNORED_CLASSES: &[&str] = &[
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "NotifyIconOverflowWindow",
+    "Windows.UI.Core.CoreWindow",
+    "ForegroundStaging",
+    "ApplicationManager_DesktopShellWindow",
+    "EdgeUiInputTopWndClass",
+    "NarratorHelperWindow",
+    "AeroSpaceWinTrayWindow",
+    "AeroSpaceWinBorderWindow",
+    "AeroSpaceWinCursorTrailWindow",
+];
+
+pub fn hwnd_from_id(id: WindowId) -> HWND {
+    HWND(id.0 as usize as *mut c_void)
+}
+
+pub fn id_from_hwnd(hwnd: HWND) -> WindowId {
+    WindowId(hwnd.0 as usize as u64)
+}
+
+pub fn enumerate_windows(tracked_hidden: &HashSet<WindowId>) -> Vec<OsWindowInfo> {
+    struct Ctx<'a> {
+        tracked_hidden: &'a HashSet<WindowId>,
+        out: Vec<OsWindowInfo>,
+    }
+
+    let mut ctx = Ctx {
+        tracked_hidden,
+        out: Vec::new(),
+    };
+
+    unsafe {
+        let ptr = &mut ctx as *mut Ctx<'_>;
+        let _ = EnumWindows(Some(enum_windows_proc), LPARAM(ptr as isize));
+    }
+
+    return ctx.out;
+
+    unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx<'_>);
+        if let Some(info) = inspect_window(hwnd, ctx.tracked_hidden) {
+            ctx.out.push(info);
+        }
+        BOOL(1)
+    }
+}
+
+pub fn inspect_window(hwnd: HWND, tracked_hidden: &HashSet<WindowId>) -> Option<OsWindowInfo> {
+    unsafe {
+        if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() {
+            return None;
+        }
+        if GetAncestor(hwnd, GA_ROOT) != hwnd {
+            return None;
+        }
+        let wid = id_from_hwnd(hwnd);
+        let is_tracked_hidden = tracked_hidden.contains(&wid);
+        if !is_tracked_hidden && !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        if !is_tracked_hidden && is_dwm_cloaked(hwnd) {
+            return None;
+        }
+
+        let class_name = get_class_name(hwnd);
+        if class_name.is_empty() || IGNORED_CLASSES.contains(&class_name.as_str()) {
+            return None;
+        }
+
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 || (ex_style & WS_EX_NOACTIVATE.0) != 0 {
+            return None;
+        }
+
+        let owner = GetWindow(hwnd, GW_OWNER).unwrap_or(HWND(std::ptr::null_mut()));
+        let has_owner = !owner.0.is_null();
+        let is_app_window = (ex_style & WS_EX_APPWINDOW.0) != 0;
+        if has_owner && !is_app_window {
+            // Skip tiny helper popups; allow titled owned dialogs as floating only if sizeable.
+            return None;
+        }
+
+        let title = get_window_title(hwnd);
+        let is_minimized = IsIconic(hwnd).as_bool();
+        let rect = get_visible_window_rect(hwnd);
+        if !is_minimized && (rect.width < 10.0 || rect.height < 10.0) {
+            return None;
+        }
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == std::process::id() {
+            return None;
+        }
+
+        let exec_path = query_process_path(pid).unwrap_or_default();
+        let exe_stem = std::path::Path::new(&exec_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let app_bundle_id = exe_stem.to_lowercase();
+        let app_name = exe_stem;
+
+        // Heuristic: non-resizable dialog (neither WS_THICKFRAME nor WS_MAXIMIZEBOX) starts floating.
+        let resizable = (style & WS_THICKFRAME.0) != 0 || (style & WS_MAXIMIZEBOX.0) != 0;
+        let is_floating_heuristic = !resizable;
+
+        Some(OsWindowInfo {
+            id: wid,
+            title,
+            class_name,
+            app_bundle_id,
+            app_name,
+            app_pid: pid as i32,
+            app_exec_path: exec_path,
+            rect,
+            is_minimized,
+            is_floating_heuristic,
+        })
+    }
+}
+
+unsafe fn is_dwm_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    let res = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut c_void,
+        size_of::<u32>() as u32,
+    );
+    res.is_ok() && cloaked != 0
+}
+
+unsafe fn get_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let len = GetClassNameW(hwnd, &mut buf);
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+pub fn get_window_title(hwnd: HWND) -> String {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let copied = GetWindowTextW(hwnd, &mut buf);
+        if copied <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..copied as usize])
+    }
+}
+
+unsafe fn query_process_path(pid: u32) -> Option<String> {
+    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+    let _ = CloseHandle(handle);
+    if ok.is_ok() && len > 0 {
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    } else {
+        None
+    }
+}
+
+pub fn get_visible_window_rect(hwnd: HWND) -> Rect {
+    unsafe {
+        let mut ext = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut ext as *mut RECT as *mut c_void,
+            size_of::<RECT>() as u32,
+        )
+        .is_ok()
+        {
+            return rect_from_win32(ext);
+        }
+        let mut raw = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut raw);
+        rect_from_win32(raw)
+    }
+}
+
+/// Computes invisible DWM shadow border margins `(left, top, right, bottom)` so `SetWindowPos`
+/// places the visible frame flush against the exact AeroSpace layout rect.
+unsafe fn dwm_border_insets(hwnd: HWND) -> (i32, i32, i32, i32) {
+    let mut raw = RECT::default();
+    let mut ext = RECT::default();
+    if GetWindowRect(hwnd, &mut raw).is_err() {
+        return (0, 0, 0, 0);
+    }
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &mut ext as *mut RECT as *mut c_void,
+        size_of::<RECT>() as u32,
+    )
+    .is_err()
+    {
+        return (0, 0, 0, 0);
+    }
+    let left = (ext.left - raw.left).clamp(0, 32);
+    let top = (ext.top - raw.top).clamp(0, 32);
+    let right = (raw.right - ext.right).clamp(0, 32);
+    let bottom = (raw.bottom - ext.bottom).clamp(0, 32);
+    (left, top, right, bottom)
+}
+
+pub fn set_window_rect(window_id: WindowId, rect: Rect) {
+    let hwnd = hwnd_from_id(window_id);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        if IsZoomed(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let (bl, bt, br, bb) = dwm_border_insets(hwnd);
+        let x = rect.x.round() as i32 - bl;
+        let y = rect.y.round() as i32 - bt;
+        let w = (rect.width.round() as i32 + bl + br).max(1);
+        let h = (rect.height.round() as i32 + bt + bb).max(1);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND(std::ptr::null_mut()),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        );
+    }
+}
+
+fn set_dwm_transitions_disabled(hwnd: HWND, disabled: bool) {
+    unsafe {
+        let val = BOOL(if disabled { 1 } else { 0 });
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &val as *const BOOL as *const c_void,
+            size_of::<BOOL>() as u32,
+        );
+    }
+}
+
+fn stop_window_flash(hwnd: HWND) {
+    unsafe {
+        let info = FLASHWINFO {
+            cbSize: size_of::<FLASHWINFO>() as u32,
+            hwnd,
+            dwFlags: FLASHW_STOP,
+            uCount: 0,
+            dwTimeout: 0,
+        };
+        let _ = FlashWindowEx(&info);
+    }
+}
+
+pub fn show_window(window_id: WindowId) {
+    let hwnd = hwnd_from_id(window_id);
+    unsafe {
+        if IsWindow(hwnd).as_bool() {
+            set_dwm_transitions_disabled(hwnd, true);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            stop_window_flash(hwnd);
+        }
+    }
+}
+
+pub fn hide_window(window_id: WindowId) {
+    let hwnd = hwnd_from_id(window_id);
+    unsafe {
+        if IsWindow(hwnd).as_bool() {
+            set_dwm_transitions_disabled(hwnd, true);
+            stop_window_flash(hwnd);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+pub fn restore_window_transitions(window_id: WindowId) {
+    let hwnd = hwnd_from_id(window_id);
+    unsafe {
+        if IsWindow(hwnd).as_bool() {
+            set_dwm_transitions_disabled(hwnd, false);
+        }
+    }
+}
+
+pub fn focus_window(window_id: WindowId) {
+    let hwnd = hwnd_from_id(window_id);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+
+        let fg = GetForegroundWindow();
+        if fg == hwnd {
+            stop_window_flash(hwnd);
+            return;
+        }
+
+        // Send a no-op unassigned key-up event + AllowSetForegroundWindow so Windows grants
+        // foreground activation on the first attempt without triggering a red taskbar flash.
+        let dummy = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let _ = SendInput(&[dummy], size_of::<INPUT>() as i32);
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let target_tid = GetWindowThreadProcessId(hwnd, None);
+
+        let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached_target = target_tid != 0
+            && target_tid != cur_tid
+            && target_tid != fg_tid
+            && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+
+        if attached_target {
+            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+
+        stop_window_flash(hwnd);
+    }
+}
+
+pub fn close_window(window_id: WindowId) {
+    let hwnd = hwnd_from_id(window_id);
+    unsafe {
+        if IsWindow(hwnd).as_bool() {
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn get_foreground_window() -> Option<WindowId> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            None
+        } else {
+            Some(id_from_hwnd(hwnd))
+        }
+    }
+}
+
+pub fn get_cursor_pos() -> Point {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            Point::new(pt.x as f64, pt.y as f64)
+        } else {
+            Point::default()
+        }
+    }
+}
+
+pub fn set_cursor_pos(point: Point) {
+    unsafe {
+        let _ = SetCursorPos(point.x.round() as i32, point.y.round() as i32);
+    }
+}
+
+fn rect_from_win32(r: RECT) -> Rect {
+    Rect::new(
+        r.left as f64,
+        r.top as f64,
+        (r.right - r.left) as f64,
+        (r.bottom - r.top) as f64,
+    )
+}

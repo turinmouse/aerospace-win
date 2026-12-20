@@ -1,0 +1,11 @@
+[package]
+name = "aerospace-win32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aerospace-core.workspace = true
+indexmap.workspace = true
+tracing.workspace = true
+windows.workspace = true

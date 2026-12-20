@@ -1,0 +1,23 @@
+[package]
+name = "aerospace-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "aerospace-win"
+path = "src/bin/aerospace-win.rs"
+
+[[bin]]
+name = "aerospace"
+path = "src/bin/aerospace.rs"
+
+[dependencies]
+aerospace-core.workspace = true
+aerospace-engine.workspace = true
+aerospace-ipc.workspace = true
+aerospace-win32.workspace = true
+indexmap.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

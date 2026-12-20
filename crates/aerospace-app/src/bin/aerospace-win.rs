@@ -1,0 +1,1077 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use aerospace_core::command::{parse_cmd_args, CmdArgs, ParseCmdError, ParseOptions, SubscribeEvent};
+use aerospace_core::config::{
+    discover_config_path, parse_config, Config, DiscoveredConfig, DEFAULT_CONFIG_TOML,
+};
+use aerospace_core::model::{compare_logical, WindowId};
+use aerospace_engine::commands::{
+    execute_command, execute_shell, trigger_hotkey, CommandOutput, ExecContext, EXIT_FAIL, EXIT_OK,
+};
+use aerospace_engine::layout::apply_layout;
+use aerospace_engine::tree::{PlatformEffect, WindowSnapshot, WmEvent, WmState};
+use aerospace_ipc::{
+    default_pipe_name, ClientRequest, PipeListener, PipeStream, ServerAnswer,
+};
+use aerospace_win32::border::BorderController;
+use aerospace_win32::cursor_trail::CursorTrailController;
+use aerospace_win32::events::{start_win_event_thread, WinEvent};
+use aerospace_win32::hotkeys::{start_keyboard_hook_thread, update_hotkey_table, HotkeyEvent};
+use aerospace_win32::monitors::enumerate_monitors;
+use aerospace_win32::system::{
+    attach_parent_console, enable_per_monitor_dpi_awareness, execute_volume,
+    install_ctrl_c_handler, load_and_clear_crashed_hidden_windows, persist_hidden_windows,
+    set_start_at_login, spawn_process_detached, spawn_shell_detached, ConfigWatcher,
+    SingleInstanceGuard,
+};
+use aerospace_win32::tray::{
+    start_tray_thread, update_tray_snapshot, TrayAction, TraySnapshot, TrayWindowEntry,
+    TrayWorkspaceEntry,
+};
+use aerospace_win32::windows_api::{
+    close_window, enumerate_windows, focus_window, get_cursor_pos, get_foreground_window,
+    get_visible_window_rect, get_window_title, hide_window, hwnd_from_id, inspect_window,
+    restore_window_transitions, set_cursor_pos, set_window_rect, show_window, OsWindowInfo,
+};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
+
+const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+static PANIC_HIDDEN_WINDOWS: OnceLock<Mutex<Vec<WindowId>>> = OnceLock::new();
+
+struct CliOpts {
+    config_path: Option<PathBuf>,
+    pipe_name: String,
+    check_config: bool,
+    no_tray: bool,
+    no_manage_windows: bool,
+}
+
+enum DaemonMsg {
+    Hotkey(HotkeyEvent),
+    WinEvent(WinEvent),
+    Tray(TrayAction),
+    ConfigFileChanged,
+    IpcRequest {
+        req: ClientRequest,
+        reply_tx: Sender<ServerAnswer>,
+    },
+    IpcSubscribe {
+        events: HashSet<String>,
+        send_initial: bool,
+        stream: PipeStream,
+    },
+    Shutdown,
+}
+
+struct Subscriber {
+    events: HashSet<String>,
+    tx: SyncSender<WmEvent>,
+}
+
+fn parse_cli_opts() -> Result<CliOpts, String> {
+    let mut opts = CliOpts {
+        config_path: None,
+        pipe_name: std::env::var("AEROSPACE_PIPE_NAME").unwrap_or_else(|_| default_pipe_name()),
+        check_config: false,
+        no_tray: false,
+        no_manage_windows: false,
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: aerospace-win [--config-path <path>] [--pipe <name>] [--check-config] [--no-tray] [--no-manage-windows]"
+                );
+                std::process::exit(0);
+            }
+            "-v" | "--version" => {
+                println!("aerospace-win {SERVER_VERSION}");
+                std::process::exit(0);
+            }
+            "--config-path" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "'--config-path' requires a file path".to_string())?;
+                opts.config_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--pipe" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "'--pipe' requires a pipe name".to_string())?;
+                opts.pipe_name = val.clone();
+                i += 2;
+            }
+            "--check-config" => {
+                opts.check_config = true;
+                i += 1;
+            }
+            "--no-tray" => {
+                opts.no_tray = true;
+                i += 1;
+            }
+            "--no-manage-windows" => {
+                opts.no_manage_windows = true;
+                i += 1;
+            }
+            other => return Err(format!("Unknown option '{other}'")),
+        }
+    }
+    Ok(opts)
+}
+
+struct LoadedConfig {
+    config: Config,
+    path: Option<PathBuf>,
+    errors: Vec<String>,
+    warnings: Vec<String>,
+    prevent_reload: bool,
+}
+
+fn load_config(explicit: Option<&Path>) -> Result<LoadedConfig, String> {
+    match discover_config_path(explicit) {
+        DiscoveredConfig::Explicit(p) => {
+            if !p.exists() {
+                return Err(format!("Config file does not exist: {}", p.display()));
+            }
+            let content = std::fs::read_to_string(&p)
+                .map_err(|e| format!("Failed to read {}: {e}", p.display()))?;
+            let res = parse_config(&content);
+            Ok(LoadedConfig {
+                config: res.config,
+                path: Some(p),
+                errors: res.errors,
+                warnings: res.warnings,
+                prevent_reload: res.prevent_config_reload,
+            })
+        }
+        DiscoveredConfig::UserFile(p) => {
+            let content = std::fs::read_to_string(&p)
+                .map_err(|e| format!("Failed to read {}: {e}", p.display()))?;
+            let res = parse_config(&content);
+            Ok(LoadedConfig {
+                config: res.config,
+                path: Some(p),
+                errors: res.errors,
+                warnings: res.warnings,
+                prevent_reload: res.prevent_config_reload,
+            })
+        }
+        DiscoveredConfig::BundledDefault => {
+            let res = parse_config(DEFAULT_CONFIG_TOML);
+            Ok(LoadedConfig {
+                config: res.config,
+                path: None,
+                errors: res.errors,
+                warnings: res.warnings,
+                prevent_reload: res.prevent_config_reload,
+            })
+        }
+        DiscoveredConfig::Ambiguous(paths) => {
+            let joined = paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let fallback = parse_config(DEFAULT_CONFIG_TOML);
+            Ok(LoadedConfig {
+                config: fallback.config,
+                path: None,
+                errors: vec![format!("Ambiguous config files found: {joined}")],
+                warnings: Vec::new(),
+                prevent_reload: true,
+            })
+        }
+    }
+}
+
+fn os_to_snapshot(info: OsWindowInfo) -> WindowSnapshot {
+    WindowSnapshot {
+        id: info.id,
+        title: info.title,
+        app_bundle_id: info.app_bundle_id,
+        app_name: info.app_name,
+        app_pid: info.app_pid,
+        app_exec_path: info.app_exec_path,
+        rect: info.rect,
+        is_minimized: info.is_minimized,
+        is_floating_heuristic: info.is_floating_heuristic,
+    }
+}
+
+fn main() -> ExitCode {
+    if std::env::args().any(|a| matches!(a.as_str(), "-h" | "--help" | "-v" | "--version" | "--check-config")) {
+        attach_parent_console();
+    }
+    enable_per_monitor_dpi_awareness();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let opts = match parse_cli_opts() {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let loaded = match load_config(opts.config_path.as_deref()) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if opts.check_config {
+        for w in &loaded.warnings {
+            eprintln!("WARNING: {w}");
+        }
+        for e in &loaded.errors {
+            eprintln!("ERROR: {e}");
+        }
+        if !loaded.errors.is_empty() {
+            return ExitCode::from(2);
+        }
+        println!(
+            "Config OK: {} (version={}, modes={}, persistent_workspaces={})",
+            loaded
+                .path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<bundled default-config.toml>".to_string()),
+            loaded.config.config_version,
+            loaded.config.modes.len(),
+            loaded.config.persistent_workspaces.len(),
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let _single_instance = match SingleInstanceGuard::acquire(&opts.pipe_name) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if !opts.no_manage_windows {
+        // Recover any windows left hidden by an unclean previous exit.
+        for raw_id in load_and_clear_crashed_hidden_windows() {
+            show_window(WindowId(raw_id));
+        }
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if let Some(lock) = PANIC_HIDDEN_WINDOWS.get() {
+                if let Ok(ids) = lock.lock() {
+                    for &wid in ids.iter() {
+                        show_window(wid);
+                    }
+                }
+            }
+            persist_hidden_windows(&[]);
+            default_hook(info);
+        }));
+    }
+
+    for w in &loaded.warnings {
+        tracing::warn!("Config warning: {w}");
+    }
+    for e in &loaded.errors {
+        tracing::error!("Config error: {e}");
+    }
+
+    let monitors = enumerate_monitors();
+    let config_path_str = loaded.path.as_ref().map(|p| p.display().to_string());
+    let mut state = WmState::new(loaded.config, config_path_str, monitors);
+    state.mouse_position = get_cursor_pos();
+
+    // Initial window discovery.
+    let tracked_hidden: HashSet<WindowId> = HashSet::new();
+    let initial_windows = enumerate_windows(&tracked_hidden);
+    for w in initial_windows {
+        state.add_window(os_to_snapshot(w), true);
+    }
+    if let Some(fg) = get_foreground_window() {
+        if let Some(w) = state.windows.get(&fg) {
+            let ws = w.workspace.clone();
+            state.set_focus(ws, Some(fg));
+        }
+    }
+
+    if !opts.no_manage_windows {
+        if state.config.start_at_login {
+            let _ = set_start_at_login(true);
+        }
+        apply_layout(&mut state);
+        let startup = state.config.after_startup_command.clone();
+        if !startup.is_empty() {
+            let _ = execute_shell(&mut state, &startup, &ExecContext::default());
+            apply_layout(&mut state);
+        }
+    }
+
+    let (tx, rx): (Sender<DaemonMsg>, Receiver<DaemonMsg>) = mpsc::channel();
+    let (sig_tx, sig_rx) = mpsc::channel();
+    install_ctrl_c_handler(sig_tx);
+    let tx_sig = tx.clone();
+    thread::spawn(move || {
+        if sig_rx.recv().is_ok() {
+            let _ = tx_sig.send(DaemonMsg::Shutdown);
+        }
+    });
+
+    let mut subscribers: Vec<Subscriber> = Vec::new();
+    let mut hidden_by_wm: HashSet<WindowId> = HashSet::new();
+    let border = if !opts.no_manage_windows {
+        Some(BorderController::start(state.config.focused_border.clone()))
+    } else {
+        None
+    };
+    let cursor_trail = if !opts.no_manage_windows {
+        Some(CursorTrailController::start())
+    } else {
+        None
+    };
+    flush_effects(
+        &mut state,
+        &mut subscribers,
+        &mut hidden_by_wm,
+        &border,
+        &cursor_trail,
+        opts.no_manage_windows,
+    );
+
+    if !opts.no_manage_windows {
+        update_hotkey_table(&state.config, &state.active_mode, state.enabled);
+        let (hk_tx, hk_rx) = mpsc::channel();
+        start_keyboard_hook_thread(hk_tx);
+        let tx_hk = tx.clone();
+        thread::spawn(move || {
+            while let Ok(ev) = hk_rx.recv() {
+                if tx_hk.send(DaemonMsg::Hotkey(ev)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let (we_tx, we_rx) = mpsc::channel();
+        start_win_event_thread(we_tx);
+        let tx_we = tx.clone();
+        thread::spawn(move || {
+            while let Ok(ev) = we_rx.recv() {
+                if tx_we.send(DaemonMsg::WinEvent(ev)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    if !opts.no_tray {
+        update_tray_snapshot(build_tray_snapshot(&state));
+        let (tray_tx, tray_rx) = mpsc::channel();
+        start_tray_thread(tray_tx);
+        let tx_tray = tx.clone();
+        thread::spawn(move || {
+            while let Ok(act) = tray_rx.recv() {
+                if tx_tray.send(DaemonMsg::Tray(act)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    let mut _watcher = setup_watcher(&state, loaded.path.as_deref(), &tx);
+
+    // Start Named Pipe IPC server thread.
+    let stop_ipc = Arc::new(AtomicBool::new(false));
+    start_ipc_server(opts.pipe_name.clone(), tx.clone(), Arc::clone(&stop_ipc));
+    tracing::info!(
+        "aerospace-win {SERVER_VERSION} running (pipe={}, monitors={}, windows={})",
+        opts.pipe_name,
+        state.monitors.len(),
+        state.windows.len()
+    );
+
+    // Main event loop.
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            DaemonMsg::Shutdown => break,
+            DaemonMsg::Hotkey(ev) => {
+                state.mouse_position = get_cursor_pos();
+                let _ = trigger_hotkey(&mut state, &ev.mode, &ev.binding_code);
+                update_hotkey_table(&state.config, &state.active_mode, state.enabled);
+                flush_effects(
+                    &mut state,
+                    &mut subscribers,
+                    &mut hidden_by_wm,
+                    &border,
+                    &cursor_trail,
+                    opts.no_manage_windows,
+                );
+            }
+            DaemonMsg::WinEvent(ev) => {
+                handle_win_event(&mut state, ev, &hidden_by_wm);
+                flush_effects(
+                    &mut state,
+                    &mut subscribers,
+                    &mut hidden_by_wm,
+                    &border,
+                    &cursor_trail,
+                    opts.no_manage_windows,
+                );
+            }
+            DaemonMsg::Tray(act) => match act {
+                TrayAction::Quit => break,
+                TrayAction::ToggleEnable => {
+                    let _ = execute_command(
+                        &mut state,
+                        &CmdArgs::Enable {
+                            state: aerospace_core::command::EnableState::Toggle,
+                            fail_if_noop: false,
+                        },
+                        &ExecContext::default(),
+                    );
+                    update_hotkey_table(&state.config, &state.active_mode, state.enabled);
+                    flush_effects(
+                        &mut state,
+                        &mut subscribers,
+                        &mut hidden_by_wm,
+                        &border,
+                        &cursor_trail,
+                        opts.no_manage_windows,
+                    );
+                }
+                TrayAction::ReloadConfig => {
+                    let _ = reload_config_live(
+                        &mut state,
+                        opts.config_path.as_deref(),
+                        false,
+                        false,
+                        &mut _watcher,
+                        &tx,
+                        opts.no_manage_windows,
+                    );
+                    flush_effects(
+                        &mut state,
+                        &mut subscribers,
+                        &mut hidden_by_wm,
+                        &border,
+                        &cursor_trail,
+                        opts.no_manage_windows,
+                    );
+                }
+                TrayAction::DisplayChanged => {
+                    state.update_monitors(enumerate_monitors());
+                    apply_layout(&mut state);
+                    flush_effects(
+                        &mut state,
+                        &mut subscribers,
+                        &mut hidden_by_wm,
+                        &border,
+                        &cursor_trail,
+                        opts.no_manage_windows,
+                    );
+                }
+                TrayAction::SwitchWorkspace(ws_name) => {
+                    state.set_focus(ws_name, None);
+                    state.refresh_model();
+                    apply_layout(&mut state);
+                    flush_effects(
+                        &mut state,
+                        &mut subscribers,
+                        &mut hidden_by_wm,
+                        &border,
+                        &cursor_trail,
+                        opts.no_manage_windows,
+                    );
+                }
+                TrayAction::FocusWindow(wid) => {
+                    if let Some(w) = state.windows.get(&wid) {
+                        let ws_name = w.workspace.clone();
+                        state.set_focus(ws_name, Some(wid));
+                        state.refresh_model();
+                        apply_layout(&mut state);
+                        flush_effects(
+                            &mut state,
+                            &mut subscribers,
+                            &mut hidden_by_wm,
+                            &border,
+                            &cursor_trail,
+                            opts.no_manage_windows,
+                        );
+                    }
+                }
+            },
+            DaemonMsg::ConfigFileChanged => {
+                let _ = reload_config_live(
+                    &mut state,
+                    opts.config_path.as_deref(),
+                    false,
+                    false,
+                    &mut _watcher,
+                    &tx,
+                    opts.no_manage_windows,
+                );
+                flush_effects(
+                    &mut state,
+                    &mut subscribers,
+                    &mut hidden_by_wm,
+                    &border,
+                    &cursor_trail,
+                    opts.no_manage_windows,
+                );
+            }
+            DaemonMsg::IpcRequest { req, reply_tx } => {
+                state.mouse_position = get_cursor_pos();
+                let answer = handle_ipc_request(
+                    &mut state,
+                    req,
+                    opts.config_path.as_deref(),
+                    &mut _watcher,
+                    &tx,
+                    opts.no_manage_windows,
+                );
+                flush_effects(
+                    &mut state,
+                    &mut subscribers,
+                    &mut hidden_by_wm,
+                    &border,
+                    &cursor_trail,
+                    opts.no_manage_windows,
+                );
+                let _ = reply_tx.send(answer);
+            }
+            DaemonMsg::IpcSubscribe {
+                events,
+                send_initial,
+                mut stream,
+            } => {
+                let initial = if send_initial {
+                    build_initial_events(&state, &events)
+                } else {
+                    Vec::new()
+                };
+                let (sub_tx, sub_rx) = mpsc::sync_channel::<WmEvent>(64);
+                thread::spawn(move || {
+                    for init_ev in initial {
+                        if stream.write_frame(&init_ev).is_err() {
+                            return;
+                        }
+                    }
+                    while let Ok(ev) = sub_rx.recv() {
+                        if stream.write_frame(&ev).is_err() {
+                            break;
+                        }
+                    }
+                });
+                subscribers.push(Subscriber { events, tx: sub_tx });
+            }
+        }
+    }
+
+    // Clean shutdown: restore EVERY hidden window so nothing is ever lost.
+    stop_ipc.store(true, Ordering::Relaxed);
+    if let Some(ref b) = border {
+        b.shutdown();
+    }
+    if let Some(ref ct) = cursor_trail {
+        ct.shutdown();
+    }
+    if !opts.no_manage_windows {
+        for wid in hidden_by_wm {
+            show_window(wid);
+        }
+        for &wid in state.windows.keys() {
+            restore_window_transitions(wid);
+        }
+        persist_hidden_windows(&[]);
+    }
+    tracing::info!("aerospace-win shut down cleanly");
+    ExitCode::SUCCESS
+}
+
+fn setup_watcher(
+    state: &WmState,
+    config_path: Option<&Path>,
+    tx: &Sender<DaemonMsg>,
+) -> Option<ConfigWatcher> {
+    if !state.config.auto_reload_config {
+        return None;
+    }
+    let path = config_path
+        .map(PathBuf::from)
+        .or_else(|| state.config_path.as_ref().map(PathBuf::from))?;
+    let (w_tx, w_rx) = mpsc::channel();
+    match ConfigWatcher::watch(&path, w_tx) {
+        Ok(w) => {
+            let tx_c = tx.clone();
+            thread::spawn(move || {
+                while w_rx.recv().is_ok() {
+                    if tx_c.send(DaemonMsg::ConfigFileChanged).is_err() {
+                        break;
+                    }
+                }
+            });
+            Some(w)
+        }
+        Err(e) => {
+            tracing::warn!("{e}");
+            None
+        }
+    }
+}
+
+fn handle_win_event(state: &mut WmState, ev: WinEvent, hidden_by_wm: &HashSet<WindowId>) {
+    match ev {
+        WinEvent::Created(wid) | WinEvent::Shown(wid) => {
+            if !state.windows.contains_key(&wid) {
+                if let Some(info) = inspect_window(hwnd_from_id(wid), hidden_by_wm) {
+                    state.add_window(os_to_snapshot(info), false);
+                    apply_layout(state);
+                }
+            }
+        }
+        WinEvent::Destroyed(wid) => {
+            if state.remove_window(wid) {
+                apply_layout(state);
+            }
+        }
+        WinEvent::Hidden(wid) => {
+            if !hidden_by_wm.contains(&wid) && state.remove_window(wid) {
+                apply_layout(state);
+            }
+        }
+        WinEvent::ForegroundChanged(wid) => {
+            if let Some(w) = state.windows.get(&wid) {
+                if !w.is_hidden && state.focus.window_id != Some(wid) {
+                    let ws = w.workspace.clone();
+                    state.set_focus(ws, Some(wid));
+                }
+            } else if let Some(info) = inspect_window(hwnd_from_id(wid), hidden_by_wm) {
+                state.add_window(os_to_snapshot(info), false);
+                if let Some(w) = state.windows.get(&wid) {
+                    let ws = w.workspace.clone();
+                    state.set_focus(ws, Some(wid));
+                }
+                apply_layout(state);
+            }
+        }
+        WinEvent::MinimizeStart(wid) => {
+            state.update_window_metadata(wid, None, None, Some(true));
+            apply_layout(state);
+        }
+        WinEvent::MinimizeEnd(wid) => {
+            state.update_window_metadata(wid, None, None, Some(false));
+            apply_layout(state);
+        }
+        WinEvent::MoveSizeEnd(wid) => {
+            if state.windows.contains_key(&wid) {
+                let rect = get_visible_window_rect(hwnd_from_id(wid));
+                state.update_window_metadata(wid, None, Some(rect), None);
+                apply_layout(state);
+            }
+        }
+        WinEvent::TitleChanged(wid) => {
+            if state.windows.contains_key(&wid) {
+                let title = get_window_title(hwnd_from_id(wid));
+                state.update_window_metadata(wid, Some(title), None, None);
+            }
+        }
+    }
+}
+
+fn handle_ipc_request(
+    state: &mut WmState,
+    req: ClientRequest,
+    explicit_config: Option<&Path>,
+    watcher: &mut Option<ConfigWatcher>,
+    tx: &Sender<DaemonMsg>,
+    no_manage_windows: bool,
+) -> ServerAnswer {
+    if req.args.is_empty() {
+        return ServerAnswer {
+            exit_code: EXIT_OK,
+            stdout: String::new(),
+            stderr: String::new(),
+            server_version_and_hash: SERVER_VERSION.to_string(),
+        };
+    }
+
+    let cmd = match parse_cmd_args(&req.args, ParseOptions::default()) {
+        Ok(c) => c,
+        Err(ParseCmdError::Help(h)) => {
+            return ServerAnswer {
+                exit_code: EXIT_OK,
+                stdout: h,
+                stderr: String::new(),
+                server_version_and_hash: SERVER_VERSION.to_string(),
+            };
+        }
+        Err(ParseCmdError::Err(msg)) => {
+            return ServerAnswer {
+                exit_code: EXIT_FAIL,
+                stdout: String::new(),
+                stderr: msg,
+                server_version_and_hash: SERVER_VERSION.to_string(),
+            };
+        }
+    };
+
+    let out = match cmd {
+        CmdArgs::ReloadConfig {
+            no_gui: _,
+            dry_run,
+            warnings_as_errors,
+        } => reload_config_live(
+            state,
+            explicit_config,
+            dry_run,
+            warnings_as_errors,
+            watcher,
+            tx,
+            no_manage_windows,
+        ),
+        other => {
+            let ctx = ExecContext {
+                stdin: req.stdin,
+                window_id: req.window_id.map(WindowId),
+                workspace: req.workspace,
+            };
+            let res = execute_command(state, &other, &ctx);
+            state.refresh_model();
+            apply_layout(state);
+            if !no_manage_windows {
+                update_hotkey_table(&state.config, &state.active_mode, state.enabled);
+            }
+            res
+        }
+    };
+
+    ServerAnswer {
+        exit_code: out.exit_code,
+        stdout: out.stdout.join("\n"),
+        stderr: out.stderr.join("\n"),
+        server_version_and_hash: SERVER_VERSION.to_string(),
+    }
+}
+
+fn reload_config_live(
+    state: &mut WmState,
+    explicit_config: Option<&Path>,
+    dry_run: bool,
+    warnings_as_errors: bool,
+    watcher: &mut Option<ConfigWatcher>,
+    tx: &Sender<DaemonMsg>,
+    no_manage_windows: bool,
+) -> CommandOutput {
+    let loaded = match load_config(explicit_config) {
+        Ok(l) => l,
+        Err(e) => return CommandOutput::fail(e),
+    };
+
+    let mut warnings = loaded.warnings;
+    if loaded.config.experimental_native_tabs != state.config.experimental_native_tabs {
+        warnings.push(
+            "experimental-native-tabs change requires restarting AeroSpace (no-op on Windows)"
+                .to_string(),
+        );
+    }
+
+    let has_errors =
+        !loaded.errors.is_empty() || (warnings_as_errors && !warnings.is_empty());
+
+    if !dry_run && !loaded.prevent_reload {
+        state.config = loaded.config;
+        state.config_path = loaded.path.as_ref().map(|p| p.display().to_string());
+        if !state.config.modes.contains_key(&state.active_mode) {
+            state.active_mode = "main".to_string();
+        }
+        state.refresh_model();
+        apply_layout(state);
+        if !no_manage_windows {
+            update_hotkey_table(&state.config, &state.active_mode, state.enabled);
+            let _ = set_start_at_login(state.config.start_at_login);
+        }
+        *watcher = setup_watcher(state, loaded.path.as_deref(), tx);
+    }
+
+    CommandOutput {
+        exit_code: if has_errors { EXIT_FAIL } else { EXIT_OK },
+        stdout: loaded.errors,
+        stderr: warnings,
+    }
+}
+
+fn flush_effects(
+    state: &mut WmState,
+    subscribers: &mut Vec<Subscriber>,
+    hidden_by_wm: &mut HashSet<WindowId>,
+    border: &Option<BorderController>,
+    cursor_trail: &Option<CursorTrailController>,
+    no_manage_windows: bool,
+) {
+    let effects = state.drain_effects();
+    let mut hidden_changed = false;
+    for eff in effects {
+        match eff {
+            PlatformEffect::SetWindowRect { window_id, rect } => {
+                if !no_manage_windows {
+                    set_window_rect(window_id, rect);
+                }
+            }
+            PlatformEffect::ShowWindow { window_id } => {
+                if hidden_by_wm.remove(&window_id) {
+                    hidden_changed = true;
+                }
+                if !no_manage_windows {
+                    show_window(window_id);
+                }
+            }
+            PlatformEffect::HideWindow { window_id } => {
+                if hidden_by_wm.insert(window_id) {
+                    hidden_changed = true;
+                }
+                if !no_manage_windows {
+                    hide_window(window_id);
+                }
+            }
+            PlatformEffect::FocusWindow { window_id } => {
+                if !no_manage_windows {
+                    focus_window(window_id);
+                }
+            }
+            PlatformEffect::CloseWindow { window_id, .. } => {
+                if !no_manage_windows {
+                    close_window(window_id);
+                }
+            }
+            PlatformEffect::MoveMouse { from, to } => {
+                if !no_manage_windows {
+                    set_cursor_pos(to);
+                    if let Some(ref ct) = cursor_trail {
+                        ct.trigger(from, to, &state.config.cursor_trail);
+                    }
+                }
+            }
+            PlatformEffect::ExecShell { script, env } => {
+                if !no_manage_windows {
+                    spawn_shell_detached(&script, &env);
+                }
+            }
+            PlatformEffect::ExecProcess { program, args, env } => {
+                if !no_manage_windows {
+                    spawn_process_detached(&program, &args, &env);
+                }
+            }
+            PlatformEffect::SetVolume { action, .. } => {
+                if !no_manage_windows {
+                    let _ = execute_volume(action);
+                }
+            }
+            PlatformEffect::SetStartAtLogin(enabled) => {
+                if !no_manage_windows {
+                    let _ = set_start_at_login(enabled);
+                }
+            }
+            PlatformEffect::TrayStateChanged { .. } => {}
+            PlatformEffect::EmitEvent(ev) => {
+                subscribers.retain(|sub| {
+                    if sub.events.contains(&ev.event) {
+                        !matches!(
+                            sub.tx.try_send(ev.clone()),
+                            Err(mpsc::TrySendError::Disconnected(_))
+                        )
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+    }
+    if hidden_changed && !no_manage_windows {
+        let ids: Vec<WindowId> = hidden_by_wm.iter().copied().collect();
+        let raw_ids: Vec<u64> = ids.iter().map(|w| w.0).collect();
+        persist_hidden_windows(&raw_ids);
+        let lock = PANIC_HIDDEN_WINDOWS.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(mut guard) = lock.lock() {
+            *guard = ids;
+        }
+    }
+    if let Some(ref b) = border {
+        let target_wid = state.focus.window_id.and_then(|wid| {
+            let w = state.windows.get(&wid)?;
+            if w.is_hidden || (w.is_fullscreen && !state.config.focused_border.show_in_fullscreen) {
+                None
+            } else {
+                Some(wid)
+            }
+        });
+        b.update(target_wid, &state.config.focused_border, state.enabled);
+    }
+    if !no_manage_windows {
+        update_tray_snapshot(build_tray_snapshot(state));
+    }
+}
+
+fn build_tray_snapshot(state: &WmState) -> TraySnapshot {
+    let mut ws_names: Vec<String> = state.workspaces.keys().cloned().collect();
+    ws_names.sort_by(|a, b| compare_logical(a, b));
+
+    let workspaces = ws_names
+        .into_iter()
+        .map(|name| {
+            let is_focused = state.focus.workspace == name;
+            let is_visible = state.is_workspace_visible(&name);
+            let windows = state
+                .workspace_all_windows(&name)
+                .into_iter()
+                .filter_map(|wid| state.windows.get(&wid))
+                .map(|w| TrayWindowEntry {
+                    id: w.id,
+                    app_name: w.app_name.clone(),
+                    title: w.title.clone(),
+                    is_focused: state.focus.window_id == Some(w.id),
+                })
+                .collect();
+            TrayWorkspaceEntry {
+                name,
+                is_focused,
+                is_visible,
+                windows,
+            }
+        })
+        .collect();
+
+    TraySnapshot {
+        focused_workspace: state.focus.workspace.clone(),
+        active_mode: state.active_mode.clone(),
+        enabled: state.enabled,
+        workspaces,
+    }
+}
+
+fn build_initial_events(state: &WmState, subscribed: &HashSet<String>) -> Vec<WmEvent> {
+    let mut out = Vec::new();
+    if subscribed.contains("focus-changed") {
+        let (app_bundle_id, app_name) = state
+            .focus
+            .window_id
+            .and_then(|wid| state.windows.get(&wid))
+            .map(|w| (Some(w.app_bundle_id.clone()), Some(w.app_name.clone())))
+            .unwrap_or((None, None));
+        out.push(WmEvent {
+            event: "focus-changed".to_string(),
+            window_id: state.focus.window_id.map(|w| w.0),
+            workspace: Some(state.focus.workspace.clone()),
+            prev_workspace: None,
+            monitor_id: Some(state.focus.monitor_id),
+            app_bundle_id,
+            app_name,
+            mode: None,
+            binding: None,
+        });
+    }
+    if subscribed.contains("focused-workspace-changed") {
+        out.push(WmEvent {
+            event: "focused-workspace-changed".to_string(),
+            window_id: None,
+            workspace: Some(state.focus.workspace.clone()),
+            prev_workspace: state.prev_workspace.clone(),
+            monitor_id: Some(state.focus.monitor_id),
+            app_bundle_id: None,
+            app_name: None,
+            mode: None,
+            binding: None,
+        });
+    }
+    if subscribed.contains("focused-monitor-changed") {
+        out.push(WmEvent {
+            event: "focused-monitor-changed".to_string(),
+            window_id: None,
+            workspace: Some(state.focus.workspace.clone()),
+            prev_workspace: None,
+            monitor_id: Some(state.focus.monitor_id),
+            app_bundle_id: None,
+            app_name: None,
+            mode: None,
+            binding: None,
+        });
+    }
+    if subscribed.contains("mode-changed") {
+        out.push(WmEvent {
+            event: "mode-changed".to_string(),
+            window_id: None,
+            workspace: None,
+            prev_workspace: None,
+            monitor_id: None,
+            app_bundle_id: None,
+            app_name: None,
+            mode: Some(state.active_mode.clone()),
+            binding: None,
+        });
+    }
+    out
+}
+
+fn start_ipc_server(pipe_name: String, tx: Sender<DaemonMsg>, stop: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        let listener = PipeListener::new(pipe_name);
+        while !stop.load(Ordering::Relaxed) {
+            let Ok(mut conn) = listener.accept() else {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            };
+            let tx_client = tx.clone();
+            thread::spawn(move || {
+                if conn.server_handshake().is_err() {
+                    return;
+                }
+                while let Ok(req) = conn.read_frame::<ClientRequest>() {
+                    if req.args.first().map(|s| s.as_str()) == Some("subscribe") {
+                        if let Ok(CmdArgs::Subscribe {
+                            events,
+                            send_initial,
+                        }) = parse_cmd_args(&req.args, ParseOptions::default())
+                        {
+                            let ev_set: HashSet<String> = events
+                                .into_iter()
+                                .map(|e: SubscribeEvent| e.as_str().to_string())
+                                .collect();
+                            let _ = tx_client.send(DaemonMsg::IpcSubscribe {
+                                events: ev_set,
+                                send_initial,
+                                stream: conn,
+                            });
+                            return;
+                        }
+                    }
+                    let (reply_tx, reply_rx) = mpsc::channel();
+                    if tx_client.send(DaemonMsg::IpcRequest { req, reply_tx }).is_err() {
+                        break;
+                    }
+                    let Ok(answer) = reply_rx.recv() else {
+                        break;
+                    };
+                    if conn.write_frame(&answer).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+}

@@ -1,0 +1,32 @@
+[tools]
+rust = "1.98.1"
+
+[env]
+RUSTUP_TOOLCHAIN = "1.98.1-x86_64-pc-windows-gnu"
+
+[tasks.check]
+description = "Type-check entire Rust workspace"
+run = "cargo check --workspace --all-targets"
+
+[tasks.test]
+description = "Run all workspace unit and compatibility tests"
+run = "cargo test --workspace"
+
+[tasks.clippy]
+description = "Run clippy lints across workspace"
+run = "cargo clippy --workspace --all-targets -- -D warnings"
+
+[tasks.build]
+description = "Build debug binaries (aerospace-win, aerospace)"
+run = "cargo build --workspace"
+
+[tasks.release]
+description = "Build release binaries (aerospace-win, aerospace)"
+run = "cargo build --workspace --release"
+
+[tasks.verify-configs]
+description = "Verify bundled AeroSpace default and i3-like config files parse cleanly"
+run = """
+cargo run --bin aerospace-win -- --check-config --config-path crates/aerospace-core/src/default-config.toml
+cargo run --bin aerospace-win -- --check-config --config-path crates/aerospace-core/tests/fixtures/i3-like-config-example.toml
+"""
