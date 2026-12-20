@@ -27,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const MIN_JUMP_DISTANCE_PX: f64 = 24.0;
 const INITIAL_STEP_SECS: f64 = 1.0 / 120.0;
+const STOP_DISTANCE_PX: f64 = 1.5;
 
 /// Exact Kitty `corner_index[2][4]` ordering:
 /// 0: (right, top), 1: (right, bottom), 2: (left, bottom), 3: (left, top).
@@ -65,20 +66,61 @@ impl KittyCursorTrail {
         }
         let w = cursor_w.max(2.0);
         let h = cursor_h.max(2.0);
+        // Snap anchor points to the exact integer screen pixel used by SetCursorPos so the
+        // quad's top-left corner aligns pixel-for-pixel with the cursor arrow tip.
+        let from_x0 = from.x.round();
+        let from_y0 = from.y.round();
+        let to_x0 = to.x.round();
+        let to_y0 = to.y.round();
 
         if !self.needs_render {
-            let from_x = [from.x, from.x + w];
-            let from_y = [from.y, from.y + h];
+            let from_x = [from_x0, from_x0 + w];
+            let from_y = [from_y0, from_y0 + h];
             for i in 0..4 {
                 self.corner_x[i] = from_x[CORNER_X_IDX[i]];
                 self.corner_y[i] = from_y[CORNER_Y_IDX[i]];
             }
         }
 
-        self.cursor_edge_x = [to.x, to.x + w];
-        self.cursor_edge_y = [to.y, to.y + h];
+        self.cursor_edge_x = [to_x0, to_x0 + w];
+        self.cursor_edge_y = [to_y0, to_y0 + h];
         self.needs_render = true;
         true
+    }
+
+    pub fn max_remaining_distance(&self) -> f64 {
+        let mut max_d = 0.0f64;
+        for i in 0..4 {
+            let dx = self.cursor_edge_x[CORNER_X_IDX[i]] - self.corner_x[i];
+            let dy = self.cursor_edge_y[CORNER_Y_IDX[i]] - self.corner_y[i];
+            let d = dx.hypot(dy);
+            if d > max_d {
+                max_d = d;
+            }
+        }
+        max_d
+    }
+
+    /// Computes frame opacity: stays at full `base_opacity` while the trail is in flight all the
+    /// way into the cursor arrow tip, then smoothly dissolves as the trailing corners converge so
+    /// no static block lingers under the cursor.
+    pub fn effective_opacity(&self, base_opacity: u8) -> u8 {
+        if !self.needs_render || base_opacity == 0 {
+            return 0;
+        }
+        let max_rem = self.max_remaining_distance();
+        if max_rem <= STOP_DISTANCE_PX {
+            return 0;
+        }
+        let cursor_diag = (self.cursor_edge_x[1] - self.cursor_edge_x[0])
+            .hypot(self.cursor_edge_y[1] - self.cursor_edge_y[0]);
+        let fade_dist = (cursor_diag * 1.1).max(20.0);
+        if max_rem >= fade_dist {
+            return base_opacity;
+        }
+        let u = ((max_rem - STOP_DISTANCE_PX) / (fade_dist - STOP_DISTANCE_PX)).clamp(0.0, 1.0);
+        let smooth = u * u * (3.0 - 2.0 * u);
+        ((base_opacity as f64) * smooth).round() as u8
     }
 
     pub fn step(&mut self, dt_secs: f64, decay_fast_ms: u32, decay_slow_ms: u32) -> bool {
@@ -142,16 +184,7 @@ impl KittyCursorTrail {
             self.corner_y[i] += dy[i] * step;
         }
 
-        // Stop once all corners are close enough that no visible trail extends outside the cursor box.
-        let mut still_moving = false;
-        for i in 0..4 {
-            let rem_x = (self.cursor_edge_x[CORNER_X_IDX[i]] - self.corner_x[i]).abs();
-            let rem_y = (self.cursor_edge_y[CORNER_Y_IDX[i]] - self.corner_y[i]).abs();
-            if rem_x >= 2.0 || rem_y >= 2.0 {
-                still_moving = true;
-                break;
-            }
-        }
+        let still_moving = self.max_remaining_distance() >= STOP_DISTANCE_PX;
         self.needs_render = still_moving;
         still_moving
     }
@@ -396,8 +429,9 @@ unsafe fn run_vsync_trail_loop(signal: Arc<(Mutex<SharedSignal>, Condvar)>) {
         if let Some(j) = incoming {
             config = j.config;
             let dpi_scale = dpi_scale_at_point(j.to) as f64;
-            let cursor_w = (config.size as f64 * 0.65 * dpi_scale).max(4.0);
-            let cursor_h = (config.size as f64 * 1.25 * dpi_scale).max(6.0);
+            // Match standard Windows arrow proportions (12x18 at 96 DPI, 18x27 at 144 DPI).
+            let cursor_w = (config.size as f64 * 0.75 * dpi_scale).round().max(4.0);
+            let cursor_h = (config.size as f64 * 1.125 * dpi_scale).round().max(6.0);
             if trail.trigger(j.from, j.to, cursor_w, cursor_h) {
                 just_triggered = true;
             }
@@ -418,9 +452,19 @@ unsafe fn run_vsync_trail_loop(signal: Arc<(Mutex<SharedSignal>, Condvar)>) {
         last_tick = now;
 
         if trail.step(dt, config.decay_fast_ms, config.decay_slow_ms) {
-            present_quad_direct(hwnd, &mut dib, &trail, &config, &mut visible);
-            // Lock 1:1 to DWM compositor VSync (e.g. 120Hz / 144Hz / 160Hz / 240Hz).
-            let _ = DwmFlush();
+            let eff_opacity = trail.effective_opacity(config.opacity);
+            if eff_opacity > 0 {
+                present_quad_direct(hwnd, &mut dib, &trail, config.color, eff_opacity, &mut visible);
+                // Lock 1:1 to DWM compositor VSync (e.g. 120Hz / 144Hz / 160Hz / 240Hz).
+                let _ = DwmFlush();
+            } else {
+                trail.needs_render = false;
+                if visible {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    visible = false;
+                }
+                dib.clear_previous_spans();
+            }
         } else {
             if visible {
                 let _ = ShowWindow(hwnd, SW_HIDE);
@@ -472,7 +516,8 @@ unsafe fn present_quad_direct(
     hwnd: HWND,
     dib: &mut PersistentDib,
     trail: &KittyCursorTrail,
-    config: &CursorTrailConfig,
+    color: u32,
+    opacity: u8,
     visible: &mut bool,
 ) {
     let min_x = trail
@@ -518,15 +563,6 @@ unsafe fn present_quad_direct(
         local_x[i] = (trail.corner_x[i] - min_x as f64) as f32;
         local_y[i] = (trail.corner_y[i] - min_y as f64) as f32;
     }
-    let mask_x = [
-        (trail.cursor_edge_x[0] - min_x as f64) as f32,
-        (trail.cursor_edge_x[1] - min_x as f64) as f32,
-    ];
-    let mask_y = [
-        (trail.cursor_edge_y[0] - min_y as f64) as f32,
-        (trail.cursor_edge_y[1] - min_y as f64) as f32,
-    ];
-
     let stride = dib.cap_w;
     let mut dirty = std::mem::take(&mut dib.dirty_rows);
     render_kitty_quad_into_u32(
@@ -536,9 +572,9 @@ unsafe fn present_quad_direct(
         h,
         local_x,
         local_y,
-        Some((mask_x, mask_y)),
-        config.color,
-        config.opacity,
+        None,
+        color,
+        opacity,
         Some(&mut dirty),
     );
     dib.dirty_rows = dirty;

@@ -79,19 +79,45 @@ fn kitty_cursor_trail_4corner_physics_and_quad_rasterizer() {
     assert!((trail.cursor_edge_x[0] - 1100.0).abs() < 1e-6);
     assert!((trail.cursor_edge_y[0] - 700.0).abs() < 1e-6);
     assert!(trail.step(1.0 / 60.0, 100, 400));
+    assert_eq!(trail.effective_opacity(205), 205);
 
     let prog_br = trail.corner_x[1] - 112.0;
     let prog_tr = trail.corner_x[0] - 112.0;
     let prog_tl = trail.corner_x[3] - 100.0;
     assert!(prog_br > prog_tr && prog_tr > prog_tl);
 
-    // Converges cleanly to target cursor box.
+    // Converges cleanly to target cursor box with smooth end-of-flight fade.
+    let mut saw_fade = false;
     for _ in 0..200 {
         if !trail.step(1.0 / 60.0, 100, 400) {
             break;
         }
+        let op = trail.effective_opacity(205);
+        if op > 0 && op < 205 {
+            saw_fade = true;
+        }
     }
+    assert!(saw_fade, "Expected smooth opacity fade near convergence");
     assert!(!trail.needs_render);
+    assert_eq!(trail.effective_opacity(205), 0);
+    // Top-left corner (index 3) converges within 1.5px of cursor arrow tip (1100, 700).
+    assert!((trail.corner_x[3] - 1100.0).abs() < 1.5);
+    assert!((trail.corner_y[3] - 700.0).abs() < 1.5);
+
+    // Upward move: top-left corner leads directly to arrow tip (500, 400).
+    let mut up = KittyCursorTrail::default();
+    assert!(up.trigger(Point::new(500.0, 1200.0), Point::new(500.0, 400.0), 18.0, 27.0));
+    for _ in 0..10 {
+        up.step(1.0 / 120.0, 60, 240);
+    }
+    assert!(
+        (up.corner_y[3] - 400.0).abs() < 2.0,
+        "Top-left corner should reach cursor arrow tip quickly on upward jump"
+    );
+    assert!(
+        up.corner_y[2] > 427.0,
+        "Bottom-left corner should still trail behind while top-left is locked to arrow tip"
+    );
 
     // Crisp flat-opacity quad rasterization (matches Kitty trail.slang).
     let bgra = render_kitty_quad_bgra(
@@ -103,6 +129,8 @@ fn kitty_cursor_trail_4corner_physics_and_quad_rasterizer() {
         200,
     );
     assert_eq!(bgra[3], 0); // Outside corner (0,0) is transparent
+    let top_left_px = (10 * 200 + 20) * 4;
+    assert_eq!(bgra[top_left_px + 3], 200); // Exact top-left tip pixel (20,10) is painted
     let mid = (20 * 200 + 100) * 4;
     assert_eq!(bgra[mid + 3], 200); // Uniform flat opacity inside quad
 
@@ -118,17 +146,17 @@ fn kitty_cursor_trail_4corner_physics_and_quad_rasterizer() {
             1920,
             40,
             [1910.0, 1910.0, 10.0, 10.0],
-            [4.0, 36.0, 36.0, 4.0],
-            Some(([1890.0, 1910.0], [4.0, 36.0])),
+            [4.0, 31.0, 31.0, 4.0],
+            None,
             0x8FA6C2,
             205,
             Some(&mut dirty),
         );
     }
     let horiz_us = t0.elapsed().as_micros() as f64 / 100.0;
-    // Target cursor box [1890..1910, 4..36] must be completely masked out (zero lingering block).
-    assert_eq!(dst[20 * 2048 + 1900], 0);
-    // Trail body outside target cursor box must still be painted.
+    // Unmasked trail renders continuously all the way to the destination top-left pixel.
+    assert_ne!(dst[4 * 2048 + 10], 0);
+    assert_ne!(dst[20 * 2048 + 1900], 0);
     assert_ne!(dst[20 * 2048 + 500], 0);
 
     let t1 = std::time::Instant::now();
