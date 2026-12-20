@@ -39,7 +39,7 @@ jobs:
           Write-Host "Release tag: $tag"
 
       - name: Setup mise
-        uses: jdx/mise-action@v2
+        uses: jdx/mise-action@v5
         with:
           install: true
 
