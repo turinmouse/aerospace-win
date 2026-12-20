@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use aerospace_core::command::{parse_cmd_args, CmdArgs, ParseCmdError, ParseOptions, SubscribeEvent};
+use aerospace_core::command::{
+    parse_cmd_args, CmdArgs, LayoutArg, ParseCmdError, ParseOptions, SubscribeEvent,
+};
 use aerospace_core::config::{
     discover_config_path, parse_config, Config, DiscoveredConfig, DEFAULT_CONFIG_TOML,
 };
@@ -9,7 +11,7 @@ use aerospace_engine::commands::{
     execute_command, execute_shell, trigger_hotkey, CommandOutput, ExecContext, EXIT_FAIL, EXIT_OK,
 };
 use aerospace_engine::layout::apply_layout;
-use aerospace_engine::tree::{PlatformEffect, WindowSnapshot, WmEvent, WmState};
+use aerospace_engine::tree::{PlatformEffect, WindowPlacement, WindowSnapshot, WmEvent, WmState};
 use aerospace_ipc::{
     default_pipe_name, ClientRequest, PipeListener, PipeStream, ServerAnswer,
 };
@@ -827,11 +829,18 @@ fn flush_effects(
 ) {
     let effects = state.drain_effects();
     let mut hidden_changed = false;
+    let mut failed_to_tile: Vec<WindowId> = Vec::new();
     for eff in effects {
         match eff {
             PlatformEffect::SetWindowRect { window_id, rect } => {
-                if !no_manage_windows {
-                    set_window_rect(window_id, rect);
+                if !no_manage_windows
+                    && !set_window_rect(window_id, rect)
+                    && matches!(
+                        state.windows.get(&window_id).map(|w| w.placement),
+                        Some(WindowPlacement::Tiled(_))
+                    )
+                {
+                    failed_to_tile.push(window_id);
                 }
             }
             PlatformEffect::ShowWindow { window_id } => {
@@ -900,6 +909,30 @@ fn flush_effects(
                         true
                     }
                 });
+            }
+        }
+    }
+    if !failed_to_tile.is_empty() && !no_manage_windows {
+        for wid in failed_to_tile {
+            tracing::info!("Demoting unmanageable/uncapturable window {} to floating", wid.0);
+            let _ = execute_command(
+                state,
+                &CmdArgs::Layout {
+                    layouts: vec![LayoutArg::Floating],
+                    window_id: Some(wid),
+                    workspace: None,
+                    root: false,
+                    fail_if_noop: false,
+                    for_next_detected_window: false,
+                },
+                &ExecContext::default(),
+            );
+        }
+        state.refresh_model();
+        apply_layout(state);
+        for eff in state.drain_effects() {
+            if let PlatformEffect::SetWindowRect { window_id, rect } = eff {
+                let _ = set_window_rect(window_id, rect);
             }
         }
     }

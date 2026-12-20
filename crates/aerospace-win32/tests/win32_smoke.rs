@@ -7,7 +7,9 @@ use aerospace_win32::cursor_trail::{
 use aerospace_win32::hotkeys::vk_to_keycode;
 use aerospace_win32::monitors::enumerate_monitors;
 use aerospace_win32::tray::render_text_icon_bgra;
-use aerospace_win32::windows_api::enumerate_windows;
+use aerospace_win32::windows_api::{
+    are_bounds_capturable, enumerate_windows, should_float_window,
+};
 use std::collections::HashSet;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_H, VK_OEM_1, VK_OEM_2, VK_RETURN};
 
@@ -155,4 +157,26 @@ fn kitty_cursor_trail_4corner_physics_and_quad_rasterizer() {
     assert_eq!(icon[3], 0); // transparent background, no border/box
     let center = (16 * 32 + 16) * 4;
     assert_eq!(&icon[center..center + 4], &[0xF9, 0xF5, 0xF1, 255]);
+}
+
+#[test]
+fn legacy_uncapturable_and_uipi_windows_default_to_floating() {
+    let raw = Some(Rect::new(-8.0, 0.0, 1016.0, 808.0));
+    let ext = Some(Rect::new(0.0, 0.0, 1000.0, 800.0));
+    assert!(are_bounds_capturable(raw, ext));
+    assert!(!are_bounds_capturable(raw, None));
+    assert!(!are_bounds_capturable(raw, Some(Rect::new(0.0, 0.0, 0.0, 0.0))));
+    // Implausible inset (100px mismatch) treated as uncapturable.
+    assert!(!are_bounds_capturable(
+        raw,
+        Some(Rect::new(100.0, 0.0, 800.0, 800.0))
+    ));
+
+    // Normal resizable window with valid bounds & same integrity level tiles.
+    assert!(!should_float_window("Chrome_WidgetWin_1", true, true, false));
+    // Hyper-V Manager (MMCMainFrame), uncapturable bounds, or UIPI-elevated process float.
+    assert!(should_float_window("MMCMainFrame", true, true, false));
+    assert!(should_float_window("#32770", true, true, false));
+    assert!(should_float_window("SomeLegacyApp", true, false, false));
+    assert!(should_float_window("Chrome_WidgetWin_1", true, true, true));
 }

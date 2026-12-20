@@ -1,4 +1,4 @@
-use crate::windows_api::{get_visible_window_rect, hwnd_from_id};
+use crate::windows_api::{hwnd_from_id, try_get_dwm_extended_frame_bounds};
 use aerospace_core::config::FocusedBorderConfig;
 use aerospace_core::model::{Rect, WindowId};
 use std::ffi::c_void;
@@ -255,7 +255,10 @@ unsafe fn sync_border_window(overlay: HWND, state: &mut BorderThreadState) {
         return;
     }
 
-    let rect: Rect = get_visible_window_rect(target);
+    let Some(rect) = try_get_dwm_extended_frame_bounds(target) else {
+        hide(state);
+        return;
+    };
     let x = rect.x.round() as i32;
     let y = rect.y.round() as i32;
     let w = rect.width.round() as i32;

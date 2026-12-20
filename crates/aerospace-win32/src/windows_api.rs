@@ -2,15 +2,17 @@ use aerospace_core::model::{Point, Rect, WindowId};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::OnceLock;
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
     DWMWA_TRANSITIONS_FORCEDISABLED,
 };
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
@@ -53,6 +55,14 @@ const IGNORED_CLASSES: &[&str] = &[
     "AeroSpaceWinTrayWindow",
     "AeroSpaceWinBorderWindow",
     "AeroSpaceWinCursorTrailWindow",
+];
+
+/// Legacy Win32 / MMC classes whose custom frames or child layouts do not tile reliably.
+const LEGACY_FLOATING_CLASSES: &[&str] = &[
+    "MMCMainFrame",
+    "#32770",
+    "TaskManagerWindow",
+    "RegEdit_RegEdit",
 ];
 
 pub fn hwnd_from_id(id: WindowId) -> HWND {
@@ -128,7 +138,9 @@ pub fn inspect_window(hwnd: HWND, tracked_hidden: &HashSet<WindowId>) -> Option<
 
         let title = get_window_title(hwnd);
         let is_minimized = IsIconic(hwnd).as_bool();
-        let rect = get_visible_window_rect(hwnd);
+        let raw_rect = get_raw_window_rect(hwnd);
+        let ext_rect = try_get_dwm_extended_frame_bounds(hwnd);
+        let rect = ext_rect.or(raw_rect).unwrap_or_default();
         if !is_minimized && (rect.width < 10.0 || rect.height < 10.0) {
             return None;
         }
@@ -148,9 +160,15 @@ pub fn inspect_window(hwnd: HWND, tracked_hidden: &HashSet<WindowId>) -> Option<
         let app_bundle_id = exe_stem.to_lowercase();
         let app_name = exe_stem;
 
-        // Heuristic: non-resizable dialog (neither WS_THICKFRAME nor WS_MAXIMIZEBOX) starts floating.
         let resizable = (style & WS_THICKFRAME.0) != 0 || (style & WS_MAXIMIZEBOX.0) != 0;
-        let is_floating_heuristic = !resizable;
+        let uipi_blocked = is_uipi_blocked_process(pid);
+        let bounds_valid = is_minimized || are_bounds_capturable(raw_rect, ext_rect);
+        let is_floating_heuristic = should_float_window(
+            &class_name,
+            resizable,
+            bounds_valid,
+            uipi_blocked,
+        );
 
         Some(OsWindowInfo {
             id: wid,
@@ -215,7 +233,7 @@ unsafe fn query_process_path(pid: u32) -> Option<String> {
     }
 }
 
-pub fn get_visible_window_rect(hwnd: HWND) -> Rect {
+pub fn try_get_dwm_extended_frame_bounds(hwnd: HWND) -> Option<Rect> {
     unsafe {
         let mut ext = RECT::default();
         if DwmGetWindowAttribute(
@@ -226,12 +244,113 @@ pub fn get_visible_window_rect(hwnd: HWND) -> Rect {
         )
         .is_ok()
         {
-            return rect_from_win32(ext);
+            let r = rect_from_win32(ext);
+            if r.width >= 1.0 && r.height >= 1.0 {
+                return Some(r);
+            }
         }
-        let mut raw = RECT::default();
-        let _ = GetWindowRect(hwnd, &mut raw);
-        rect_from_win32(raw)
+        None
     }
+}
+
+fn get_raw_window_rect(hwnd: HWND) -> Option<Rect> {
+    unsafe {
+        let mut raw = RECT::default();
+        if GetWindowRect(hwnd, &mut raw).is_ok() {
+            Some(rect_from_win32(raw))
+        } else {
+            None
+        }
+    }
+}
+
+pub fn get_visible_window_rect(hwnd: HWND) -> Rect {
+    try_get_dwm_extended_frame_bounds(hwnd)
+        .or_else(|| get_raw_window_rect(hwnd))
+        .unwrap_or_default()
+}
+
+/// Validates that both raw and DWM extended frame bounds were captured and have plausible border insets.
+pub fn are_bounds_capturable(raw: Option<Rect>, ext: Option<Rect>) -> bool {
+    let (Some(r), Some(e)) = (raw, ext) else {
+        return false;
+    };
+    if r.width < 10.0 || r.height < 10.0 || e.width < 10.0 || e.height < 10.0 {
+        return false;
+    }
+    let dl = e.min_x() - r.min_x();
+    let dt = e.min_y() - r.min_y();
+    let dr = r.max_x() - e.max_x();
+    let db = r.max_y() - e.max_y();
+    let inset_ok = |d: f64| (-4.0..=48.0).contains(&d);
+    inset_ok(dl) && inset_ok(dt) && inset_ok(dr) && inset_ok(db)
+}
+
+/// Pure decision function for floating heuristic: non-resizable windows, legacy MMC/dialog classes,
+/// windows whose DWM bounds cannot be cleanly captured, or UIPI-blocked elevated processes default to floating.
+pub fn should_float_window(
+    class_name: &str,
+    resizable: bool,
+    bounds_capturable: bool,
+    uipi_blocked: bool,
+) -> bool {
+    !resizable
+        || !bounds_capturable
+        || uipi_blocked
+        || LEGACY_FLOATING_CLASSES.contains(&class_name)
+}
+
+fn current_process_is_elevated() -> bool {
+    static ELEVATED: OnceLock<bool> = OnceLock::new();
+    *ELEVATED.get_or_init(|| unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut TOKEN_ELEVATION as *mut c_void),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elev.TokenIsElevated != 0
+    })
+}
+
+/// Returns `true` when the target process runs elevated above our medium-integrity process
+/// (so Windows UIPI blocks `SetWindowPos` / `ShowWindow`, as with Hyper-V Manager `mmc.exe`).
+unsafe fn is_uipi_blocked_process(pid: u32) -> bool {
+    if current_process_is_elevated() {
+        return false;
+    }
+    let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+        return true;
+    };
+    let mut token = HANDLE::default();
+    let blocked = if OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token).is_err() {
+        // Medium-integrity processes receive ERROR_ACCESS_DENIED opening an elevated process token.
+        true
+    } else {
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut TOKEN_ELEVATION as *mut c_void),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        !ok || elev.TokenIsElevated != 0
+    };
+    let _ = CloseHandle(proc_handle);
+    blocked
 }
 
 /// Computes invisible DWM shadow border margins `(left, top, right, bottom)` so `SetWindowPos`
@@ -259,11 +378,20 @@ unsafe fn dwm_border_insets(hwnd: HWND) -> (i32, i32, i32, i32) {
     (left, top, right, bottom)
 }
 
-pub fn set_window_rect(window_id: WindowId, rect: Rect) {
+/// Applies layout rect to a window. Returns `false` if bounds cannot be captured or `SetWindowPos`
+/// is rejected by Windows (for example UIPI or legacy unmanageable windows), signaling the daemon
+/// to demote the window to floating mode instead of leaving a broken tile slot.
+pub fn set_window_rect(window_id: WindowId, rect: Rect) -> bool {
     let hwnd = hwnd_from_id(window_id);
     unsafe {
         if !IsWindow(hwnd).as_bool() {
-            return;
+            return true;
+        }
+        if !are_bounds_capturable(
+            get_raw_window_rect(hwnd),
+            try_get_dwm_extended_frame_bounds(hwnd),
+        ) {
+            return false;
         }
         if IsZoomed(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -273,7 +401,7 @@ pub fn set_window_rect(window_id: WindowId, rect: Rect) {
         let y = rect.y.round() as i32 - bt;
         let w = (rect.width.round() as i32 + bl + br).max(1);
         let h = (rect.height.round() as i32 + bt + bb).max(1);
-        let _ = SetWindowPos(
+        SetWindowPos(
             hwnd,
             HWND(std::ptr::null_mut()),
             x,
@@ -281,7 +409,8 @@ pub fn set_window_rect(window_id: WindowId, rect: Rect) {
             w,
             h,
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-        );
+        )
+        .is_ok()
     }
 }
 
