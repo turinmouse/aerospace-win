@@ -679,6 +679,21 @@ pub fn execute_command(state: &mut WmState, cmd: &CmdArgs, ctx: &ExecContext) ->
             position,
             fail_if_noop,
         } => {
+            if matches!(
+                position,
+                MousePosition::WindowLazyCenter | MousePosition::WindowForceCenter
+            ) {
+                if let Some(wid) = state.focus.window_id {
+                    let needs_relayout = state.window_is_in_focus_sensitive_layout(wid)
+                        || state
+                            .windows
+                            .get(&wid)
+                            .is_some_and(|w| w.last_applied_physical_rect.is_none());
+                    if needs_relayout {
+                        apply_layout(state);
+                    }
+                }
+            }
             let rect = match position {
                 MousePosition::MonitorLazyCenter | MousePosition::MonitorForceCenter => state
                     .monitor_slot(state.focus.monitor_id)
@@ -1881,12 +1896,52 @@ fn exec_resize(
     let mut child = TilingChild::Window(wid);
     loop {
         let c = state.containers[&cid].clone();
+        if c.layout == Layout::Niri && c.orientation == target_ori {
+            let ws_name = state.windows[&wid].workspace.clone();
+            let viewport = state
+                .workspaces
+                .get(&ws_name)
+                .and_then(|ws| state.monitor_slot(ws.monitor_id))
+                .map(|m| match target_ori {
+                    Orientation::Horizontal => m.info.visible_rect.width,
+                    Orientation::Vertical => m.info.visible_rect.height,
+                })
+                .unwrap_or(1920.0)
+                .max(1.0);
+            let cur_frac = c
+                .niri_fractions
+                .get(&child)
+                .copied()
+                .unwrap_or_else(|| state.config.niri.default_column_fraction())
+                .clamp(0.15, 1.0);
+            let new_frac = match units {
+                ResizeUnits::Add(u) => (cur_frac + (u as f64) / viewport).clamp(0.15, 1.0),
+                ResizeUnits::Subtract(u) => (cur_frac - (u as f64) / viewport).clamp(0.15, 1.0),
+                ResizeUnits::Set(u) => ((u as f64) / viewport).clamp(0.15, 1.0),
+                ResizeUnits::CyclePreset => {
+                    let presets = state.config.niri.preset_fractions();
+                    presets
+                        .iter()
+                        .copied()
+                        .find(|&p| p > cur_frac + 0.01)
+                        .unwrap_or_else(|| presets[0])
+                }
+            };
+            let c_mut = state.containers.get_mut(&cid).unwrap();
+            c_mut.niri_fractions.insert(child, new_frac);
+            return CommandOutput::ok();
+        }
         if c.layout == Layout::Tiles && c.orientation == target_ori && c.children.len() > 1 {
             let cur_w = c.weights.get(&child).copied().unwrap_or(100.0);
             let diff = match units {
                 ResizeUnits::Set(u) => u as f64 - cur_w,
                 ResizeUnits::Add(u) => u as f64,
                 ResizeUnits::Subtract(u) => -(u as f64),
+                ResizeUnits::CyclePreset => {
+                    return CommandOutput::fail(
+                        "'resize ... cycle' is only supported inside a 'niri' layout container",
+                    );
+                }
             };
             let sibling_count = (c.children.len() - 1) as f64;
             let c_mut = state.containers.get_mut(&cid).unwrap();
@@ -1922,6 +1977,13 @@ fn balance_container(state: &mut WmState, cid: ContainerId) {
         if let Some(c_mut) = state.containers.get_mut(&cid) {
             for &ch in &c.children {
                 c_mut.weights.insert(ch, avg);
+            }
+        }
+    } else if c.layout == Layout::Niri && !c.children.is_empty() {
+        let default_frac = state.config.niri.default_column_fraction();
+        if let Some(c_mut) = state.containers.get_mut(&cid) {
+            for &ch in &c.children {
+                c_mut.niri_fractions.insert(ch, default_frac);
             }
         }
     }
@@ -2046,6 +2108,7 @@ fn container_matches_layout(state: &WmState, cid: ContainerId, arg: LayoutArg) -
     match arg {
         LayoutArg::Tiles => c.layout == Layout::Tiles,
         LayoutArg::Accordion => c.layout == Layout::Accordion,
+        LayoutArg::Niri => c.layout == Layout::Niri,
         LayoutArg::Horizontal => c.orientation == Orientation::Horizontal,
         LayoutArg::Vertical => c.orientation == Orientation::Vertical,
         LayoutArg::HTiles => c.layout == Layout::Tiles && c.orientation == Orientation::Horizontal,
@@ -2056,6 +2119,8 @@ fn container_matches_layout(state: &WmState, cid: ContainerId, arg: LayoutArg) -
         LayoutArg::VAccordion => {
             c.layout == Layout::Accordion && c.orientation == Orientation::Vertical
         }
+        LayoutArg::HNiri => c.layout == Layout::Niri && c.orientation == Orientation::Horizontal,
+        LayoutArg::VNiri => c.layout == Layout::Niri && c.orientation == Orientation::Vertical,
         LayoutArg::Tiling | LayoutArg::Floating => false,
     }
 }
@@ -2081,9 +2146,11 @@ fn apply_layout_to_container(
         return CommandOutput::fail("Container not found");
     };
     let old_ori = c.orientation;
+    let old_layout = c.layout;
     match arg {
         LayoutArg::Tiles => c.layout = Layout::Tiles,
         LayoutArg::Accordion => c.layout = Layout::Accordion,
+        LayoutArg::Niri => c.layout = Layout::Niri,
         LayoutArg::Horizontal => c.orientation = Orientation::Horizontal,
         LayoutArg::Vertical => c.orientation = Orientation::Vertical,
         LayoutArg::HTiles => {
@@ -2102,7 +2169,18 @@ fn apply_layout_to_container(
             c.layout = Layout::Accordion;
             c.orientation = Orientation::Vertical;
         }
+        LayoutArg::HNiri => {
+            c.layout = Layout::Niri;
+            c.orientation = Orientation::Horizontal;
+        }
+        LayoutArg::VNiri => {
+            c.layout = Layout::Niri;
+            c.orientation = Orientation::Vertical;
+        }
         LayoutArg::Tiling | LayoutArg::Floating => {}
+    }
+    if c.layout == Layout::Niri && old_layout != Layout::Niri {
+        c.niri_scroll_initialized = false;
     }
     let new_ori = c.orientation;
     if state.config.enable_normalization_opposite_orientation_for_nested_containers
@@ -2311,6 +2389,8 @@ fn format_container_layout(layout: Layout, ori: Orientation) -> String {
         (Layout::Tiles, Orientation::Vertical) => "v_tiles".to_string(),
         (Layout::Accordion, Orientation::Horizontal) => "h_accordion".to_string(),
         (Layout::Accordion, Orientation::Vertical) => "v_accordion".to_string(),
+        (Layout::Niri, Orientation::Horizontal) => "h_niri".to_string(),
+        (Layout::Niri, Orientation::Vertical) => "v_niri".to_string(),
     }
 }
 

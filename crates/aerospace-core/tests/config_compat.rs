@@ -370,3 +370,46 @@ fn focused_border_config_defaults_and_validation() {
     );
     assert_eq!(bad.errors.len(), 3, "errors: {:?}", bad.errors);
 }
+
+#[test]
+fn niri_config_and_layout_commands_parse_cleanly() {
+    let custom = parse_config(
+        r#"
+        config-version = 2
+        default-root-container-layout = 'niri'
+
+        [niri]
+        default-column-width = 0.6
+        preset-column-widths = [0.333, 0.5, 0.667, 1.0]
+        center-focused-column = 'always'
+        animation-duration-ms = 160
+        "#,
+    );
+    assert!(custom.errors.is_empty(), "errors: {:?}", custom.errors);
+    assert_eq!(
+        custom.config.default_root_container_layout,
+        aerospace_core::model::Layout::Niri
+    );
+    assert_eq!(custom.config.niri.default_column_width_permille, 600);
+    assert_eq!(
+        custom.config.niri.preset_column_widths_permille,
+        vec![333, 500, 667, 1000]
+    );
+    assert_eq!(
+        custom.config.niri.center_focused_column,
+        aerospace_core::config::NiriCenterFocused::Always
+    );
+    assert_eq!(custom.config.niri.animation_duration_ms, 160);
+
+    let layout_cmd = parse_cmd_args(
+        &["layout".into(), "niri".into(), "tiles".into()],
+        ParseOptions::default(),
+    );
+    assert!(layout_cmd.is_ok(), "layout niri parse failed: {:?}", layout_cmd);
+
+    let cycle_cmd = parse_cmd_args(
+        &["resize".into(), "width".into(), "cycle".into()],
+        ParseOptions::default(),
+    );
+    assert!(cycle_cmd.is_ok(), "resize width cycle parse failed: {:?}", cycle_cmd);
+}

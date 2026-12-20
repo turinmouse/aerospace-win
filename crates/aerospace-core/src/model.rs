@@ -32,6 +32,7 @@ impl Orientation {
 pub enum Layout {
     Tiles,
     Accordion,
+    Niri,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

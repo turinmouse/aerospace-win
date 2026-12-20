@@ -20,6 +20,7 @@ use aerospace_win32::cursor_trail::CursorTrailController;
 use aerospace_win32::events::{start_win_event_thread, WinEvent};
 use aerospace_win32::hotkeys::{start_keyboard_hook_thread, update_hotkey_table, HotkeyEvent};
 use aerospace_win32::monitors::enumerate_monitors;
+use aerospace_win32::scroll_animator::{ScrollAnimItem, ScrollAnimator};
 use aerospace_win32::system::{
     attach_parent_console, enable_per_monitor_dpi_awareness, execute_volume,
     install_ctrl_c_handler, load_and_clear_crashed_hidden_windows, persist_hidden_windows,
@@ -349,12 +350,18 @@ fn main() -> ExitCode {
     } else {
         None
     };
+    let scroll_animator = if !opts.no_manage_windows {
+        Some(ScrollAnimator::start(border.as_ref().map(|b| b.sync_handle())))
+    } else {
+        None
+    };
     flush_effects(
         &mut state,
         &mut subscribers,
         &mut hidden_by_wm,
         &border,
         &cursor_trail,
+        &scroll_animator,
         opts.no_manage_windows,
     );
 
@@ -423,6 +430,7 @@ fn main() -> ExitCode {
                     &mut hidden_by_wm,
                     &border,
                     &cursor_trail,
+                    &scroll_animator,
                     opts.no_manage_windows,
                 );
             }
@@ -434,6 +442,7 @@ fn main() -> ExitCode {
                     &mut hidden_by_wm,
                     &border,
                     &cursor_trail,
+                    &scroll_animator,
                     opts.no_manage_windows,
                 );
             }
@@ -455,6 +464,7 @@ fn main() -> ExitCode {
                         &mut hidden_by_wm,
                         &border,
                         &cursor_trail,
+                        &scroll_animator,
                         opts.no_manage_windows,
                     );
                 }
@@ -474,6 +484,7 @@ fn main() -> ExitCode {
                         &mut hidden_by_wm,
                         &border,
                         &cursor_trail,
+                        &scroll_animator,
                         opts.no_manage_windows,
                     );
                 }
@@ -486,6 +497,7 @@ fn main() -> ExitCode {
                         &mut hidden_by_wm,
                         &border,
                         &cursor_trail,
+                        &scroll_animator,
                         opts.no_manage_windows,
                     );
                 }
@@ -499,6 +511,7 @@ fn main() -> ExitCode {
                         &mut hidden_by_wm,
                         &border,
                         &cursor_trail,
+                        &scroll_animator,
                         opts.no_manage_windows,
                     );
                 }
@@ -514,6 +527,7 @@ fn main() -> ExitCode {
                             &mut hidden_by_wm,
                             &border,
                             &cursor_trail,
+                            &scroll_animator,
                             opts.no_manage_windows,
                         );
                     }
@@ -535,6 +549,7 @@ fn main() -> ExitCode {
                     &mut hidden_by_wm,
                     &border,
                     &cursor_trail,
+                    &scroll_animator,
                     opts.no_manage_windows,
                 );
             }
@@ -554,6 +569,7 @@ fn main() -> ExitCode {
                     &mut hidden_by_wm,
                     &border,
                     &cursor_trail,
+                    &scroll_animator,
                     opts.no_manage_windows,
                 );
                 let _ = reply_tx.send(answer);
@@ -593,6 +609,9 @@ fn main() -> ExitCode {
     }
     if let Some(ref ct) = cursor_trail {
         ct.shutdown();
+    }
+    if let Some(ref sa) = scroll_animator {
+        sa.shutdown();
     }
     if !opts.no_manage_windows {
         for wid in hidden_by_wm {
@@ -663,6 +682,9 @@ fn handle_win_event(state: &mut WmState, ev: WinEvent, hidden_by_wm: &HashSet<Wi
                 if !w.is_hidden && state.focus.window_id != Some(wid) {
                     let ws = w.workspace.clone();
                     state.set_focus(ws, Some(wid));
+                    if state.window_is_in_focus_sensitive_layout(wid) {
+                        apply_layout(state);
+                    }
                 }
             } else if let Some(info) = inspect_window(hwnd_from_id(wid), hidden_by_wm) {
                 state.add_window(os_to_snapshot(info), false);
@@ -825,14 +847,19 @@ fn flush_effects(
     hidden_by_wm: &mut HashSet<WindowId>,
     border: &Option<BorderController>,
     cursor_trail: &Option<CursorTrailController>,
+    scroll_animator: &Option<ScrollAnimator>,
     no_manage_windows: bool,
 ) {
     let effects = state.drain_effects();
     let mut hidden_changed = false;
     let mut failed_to_tile: Vec<WindowId> = Vec::new();
+    let mut deferred_focus: Option<WindowId> = None;
     for eff in effects {
         match eff {
             PlatformEffect::SetWindowRect { window_id, rect } => {
+                if let Some(ref sa) = scroll_animator {
+                    sa.cancel_window(window_id);
+                }
                 if !no_manage_windows
                     && !set_window_rect(window_id, rect)
                     && matches!(
@@ -843,7 +870,57 @@ fn flush_effects(
                     failed_to_tile.push(window_id);
                 }
             }
+            PlatformEffect::AnimateScroll {
+                moves,
+                hide_after,
+                duration_ms,
+            } => {
+                let mut anim_items = Vec::with_capacity(moves.len());
+                for m in moves {
+                    if m.show_first {
+                        if hidden_by_wm.remove(&m.window_id) {
+                            hidden_changed = true;
+                        }
+                        if !no_manage_windows {
+                            let offscreen_start = aerospace_core::model::Rect::new(
+                                m.from.x,
+                                m.from.y,
+                                m.to.width,
+                                m.to.height,
+                            );
+                            let _ = set_window_rect(m.window_id, offscreen_start);
+                            show_window(m.window_id);
+                        }
+                    }
+                    anim_items.push(ScrollAnimItem {
+                        window_id: m.window_id,
+                        from: m.from,
+                        to: m.to,
+                        show_first: false,
+                    });
+                }
+                for &wid in &hide_after {
+                    if hidden_by_wm.insert(wid) {
+                        hidden_changed = true;
+                    }
+                }
+                if !no_manage_windows {
+                    if let Some(ref sa) = scroll_animator {
+                        sa.animate(anim_items, hide_after, duration_ms);
+                    } else {
+                        for item in anim_items {
+                            let _ = set_window_rect(item.window_id, item.to);
+                        }
+                        for wid in hide_after {
+                            hide_window(wid);
+                        }
+                    }
+                }
+            }
             PlatformEffect::ShowWindow { window_id } => {
+                if let Some(ref sa) = scroll_animator {
+                    sa.cancel_window(window_id);
+                }
                 if hidden_by_wm.remove(&window_id) {
                     hidden_changed = true;
                 }
@@ -852,6 +929,9 @@ fn flush_effects(
                 }
             }
             PlatformEffect::HideWindow { window_id } => {
+                if let Some(ref sa) = scroll_animator {
+                    sa.cancel_window(window_id);
+                }
                 if hidden_by_wm.insert(window_id) {
                     hidden_changed = true;
                 }
@@ -860,9 +940,7 @@ fn flush_effects(
                 }
             }
             PlatformEffect::FocusWindow { window_id } => {
-                if !no_manage_windows {
-                    focus_window(window_id);
-                }
+                deferred_focus = Some(window_id);
             }
             PlatformEffect::CloseWindow { window_id, .. } => {
                 if !no_manage_windows {
@@ -910,6 +988,11 @@ fn flush_effects(
                     }
                 });
             }
+        }
+    }
+    if let Some(wid) = deferred_focus {
+        if !no_manage_windows {
+            focus_window(wid);
         }
     }
     if !failed_to_tile.is_empty() && !no_manage_windows {

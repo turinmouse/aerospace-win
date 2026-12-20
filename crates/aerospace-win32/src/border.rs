@@ -55,12 +55,40 @@ struct BorderThreadState {
     was_topmost: bool,
 }
 
+#[derive(Clone)]
+pub struct BorderSyncHandle {
+    overlay_hwnd: Arc<Mutex<isize>>,
+}
+
+impl BorderSyncHandle {
+    pub fn sync_now(&self) {
+        if let Ok(raw) = self.overlay_hwnd.lock() {
+            if *raw != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(*raw as *mut c_void),
+                        WM_BORDER_SYNC,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+    }
+}
+
 pub struct BorderController {
     desired: Arc<Mutex<BorderTarget>>,
     overlay_hwnd: Arc<Mutex<isize>>,
 }
 
 impl BorderController {
+    pub fn sync_handle(&self) -> BorderSyncHandle {
+        BorderSyncHandle {
+            overlay_hwnd: Arc::clone(&self.overlay_hwnd),
+        }
+    }
+
     pub fn start(initial_config: FocusedBorderConfig) -> Self {
         let desired = Arc::new(Mutex::new(BorderTarget {
             window_id: None,

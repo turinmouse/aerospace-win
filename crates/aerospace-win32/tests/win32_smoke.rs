@@ -6,6 +6,7 @@ use aerospace_win32::cursor_trail::{
 };
 use aerospace_win32::hotkeys::vk_to_keycode;
 use aerospace_win32::monitors::enumerate_monitors;
+use aerospace_win32::scroll_animator::niri_ease_out;
 use aerospace_win32::tray::render_text_icon_bgra;
 use aerospace_win32::windows_api::{
     are_bounds_capturable, enumerate_windows, should_float_window,
@@ -207,4 +208,9 @@ fn legacy_uncapturable_and_uipi_windows_default_to_floating() {
     assert!(should_float_window("#32770", true, true, false));
     assert!(should_float_window("SomeLegacyApp", true, false, false));
     assert!(should_float_window("Chrome_WidgetWin_1", true, true, true));
+
+    // Niri ease-out curve starts at 0, moves fast early, and lands cleanly at 1.
+    assert!((niri_ease_out(0.0) - 0.0).abs() < 1e-9);
+    assert!(niri_ease_out(0.5) > 0.8);
+    assert!((niri_ease_out(1.0) - 1.0).abs() < 1e-9);
 }

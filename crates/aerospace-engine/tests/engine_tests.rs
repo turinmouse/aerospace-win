@@ -216,3 +216,119 @@ fn modal_hotkeys_list_commands_and_disable_unhides_all() {
         .iter()
         .any(|e| matches!(e, PlatformEffect::ShowWindow { window_id } if *window_id == WindowId(1))));
 }
+
+#[test]
+fn niri_scrollable_strip_layout_animate_scroll_resize_and_move_mouse() {
+    let cfg = parse_config(
+        r#"
+        config-version = 2
+        default-root-container-layout = 'niri'
+        gaps.inner.horizontal = 8
+        gaps.inner.vertical = 8
+        gaps.outer.left = 0
+        gaps.outer.right = 0
+        gaps.outer.top = 0
+        gaps.outer.bottom = 0
+
+        [niri]
+        default-column-width = 0.5
+        preset-column-widths = [0.333, 0.5, 0.667, 1.0]
+        center-focused-column = 'on-overflow'
+        animation-duration-ms = 180
+        "#,
+    )
+    .config;
+
+    let mon = MonitorInfo {
+        id: 1,
+        name: "Primary".to_string(),
+        rect: Rect::new(0.0, 0.0, 3840.0, 2160.0),
+        visible_rect: Rect::new(0.0, 0.0, 3840.0, 2160.0),
+        is_main: true,
+    };
+    let mut state = WmState::new(cfg, None, vec![mon]);
+    for id in 1..=3 {
+        state.add_window(snap(id, &format!("app{id}"), &format!("Title {id}")), false);
+    }
+    // Focus column 0 (Window 1) and run initial layout (snaps without scroll animation).
+    state.set_focus("1".to_string(), Some(WindowId(1)));
+    state.refresh_model();
+    apply_layout(&mut state);
+    let init_effects = state.drain_effects();
+    assert!(
+        !init_effects
+            .iter()
+            .any(|e| matches!(e, PlatformEffect::AnimateScroll { .. })),
+        "Initial Niri layout should snap, not animate"
+    );
+    // 2 half-width columns (1916 each + 8 gap = 3840) fill screen; column 2 (Window 3) is hidden off-right.
+    assert!(!state.windows[&WindowId(1)].is_hidden);
+    assert!(!state.windows[&WindowId(2)].is_hidden);
+    assert!(state.windows[&WindowId(3)].is_hidden);
+    let r1 = state.windows[&WindowId(1)].last_applied_physical_rect.unwrap();
+    let r2 = state.windows[&WindowId(2)].last_applied_physical_rect.unwrap();
+    assert!((r1.x - 0.0).abs() < 1e-6 && (r1.width - 1916.0).abs() < 1e-6);
+    assert!((r2.x - 1924.0).abs() < 1e-6 && (r2.width - 1916.0).abs() < 1e-6);
+
+    // Focus right -> Window 2 centers in viewport with Window 1 peeking left & Window 3 sliding in right!
+    run(&mut state, "focus right");
+    let scroll_effects = state.drain_effects();
+    let anim = scroll_effects
+        .iter()
+        .find_map(|e| match e {
+            PlatformEffect::AnimateScroll {
+                moves,
+                hide_after,
+                duration_ms,
+            } => Some((moves, hide_after, *duration_ms)),
+            _ => None,
+        })
+        .expect("Expected AnimateScroll when Niri viewport shifts");
+    assert_eq!(anim.2, 180);
+    assert!(anim.1.is_empty()); // All 3 windows visible (W1 peeking left, W2 centered, W3 peeking right)
+    assert_eq!(anim.0.len(), 3);
+    assert!(anim.0.iter().any(|m| m.window_id == WindowId(3) && m.show_first));
+
+    let r2_centered = state.windows[&WindowId(2)].last_applied_physical_rect.unwrap();
+    assert!((r2_centered.x - 962.0).abs() < 1e-6);
+    assert!(!state.windows[&WindowId(3)].is_hidden);
+
+    // Focus right -> Window 3 slides into right half while Window 1 slides off-left into hide_after!
+    run(&mut state, "focus right");
+    let scroll2 = state.drain_effects();
+    let anim2 = scroll2
+        .iter()
+        .find_map(|e| match e {
+            PlatformEffect::AnimateScroll {
+                moves, hide_after, ..
+            } => Some((moves, hide_after)),
+            _ => None,
+        })
+        .expect("Expected AnimateScroll when scrolling to column 3");
+    assert!(anim2.1.contains(&WindowId(1)));
+    assert!(state.windows[&WindowId(1)].is_hidden);
+    assert!(!state.windows[&WindowId(3)].is_hidden);
+
+    // Cycle preset column width: 0.5 -> 0.667 without shrinking siblings!
+    run(&mut state, "resize width cycle");
+    let r3_wide = state.windows[&WindowId(3)].last_applied_physical_rect.unwrap();
+    let r2_unchanged = state.windows[&WindowId(2)].last_applied_physical_rect.unwrap();
+    assert!(r3_wide.width > 2500.0);
+    assert!((r2_unchanged.width - 1916.0).abs() < 1e-6);
+
+    // Focus back left + move-mouse targets the post-scroll landing center (not old off-screen pos).
+    let out = run(&mut state, "focus left");
+    assert_eq!(out.exit_code, 0);
+    let _ = state.drain_effects();
+    run(&mut state, "focus left");
+    let _ = state.drain_effects();
+    run(&mut state, "move-mouse window-force-center");
+    let mm_effects = state.drain_effects();
+    let moved_to = mm_effects.iter().find_map(|e| match e {
+        PlatformEffect::MoveMouse { to, .. } => Some(*to),
+        _ => None,
+    });
+    assert!(moved_to.is_some());
+    let pt = moved_to.unwrap();
+    assert!(pt.x > 0.0 && pt.x < 1920.0);
+}

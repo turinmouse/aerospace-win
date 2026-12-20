@@ -31,6 +31,12 @@ pub struct TilingContainer {
     pub children: Vec<TilingChild>,
     pub weights: IndexMap<TilingChild, f64>,
     pub mru_child: Option<TilingChild>,
+    /// Current viewport scroll offset along `orientation` in physical pixels (used by `Layout::Niri`).
+    pub scroll_offset: f64,
+    /// Becomes `true` after the first Niri layout pass so only subsequent viewport shifts animate.
+    pub niri_scroll_initialized: bool,
+    /// Per-child column width fraction (`0.15..=1.0`) in `Layout::Niri`.
+    pub niri_fractions: IndexMap<TilingChild, f64>,
 }
 
 impl TilingContainer {
@@ -48,6 +54,9 @@ impl TilingContainer {
             children: Vec::new(),
             weights: IndexMap::new(),
             mru_child: None,
+            scroll_offset: 0.0,
+            niri_scroll_initialized: false,
+            niri_fractions: IndexMap::new(),
         }
     }
 
@@ -79,6 +88,7 @@ impl TilingContainer {
         let pos = self.children.iter().position(|c| c == &child)?;
         self.children.remove(pos);
         let w = self.weights.shift_remove(&child).unwrap_or(1.0);
+        self.niri_fractions.shift_remove(&child);
         if self.mru_child == Some(child) {
             self.mru_child = self.children.last().copied();
         }
@@ -189,8 +199,21 @@ pub struct WmEvent {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ScrollMove {
+    pub window_id: WindowId,
+    pub from: Rect,
+    pub to: Rect,
+    pub show_first: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum PlatformEffect {
     SetWindowRect { window_id: WindowId, rect: Rect },
+    AnimateScroll {
+        moves: Vec<ScrollMove>,
+        hide_after: Vec<WindowId>,
+        duration_ms: u32,
+    },
     ShowWindow { window_id: WindowId },
     HideWindow { window_id: WindowId },
     FocusWindow { window_id: WindowId },
@@ -1154,6 +1177,23 @@ impl WmState {
         for sub in subs {
             self.normalize_opposite_orientation(sub, Some(my_orientation));
         }
+    }
+
+    pub fn window_is_in_focus_sensitive_layout(&self, wid: WindowId) -> bool {
+        let Some(WindowPlacement::Tiled(mut cid)) = self.windows.get(&wid).map(|w| w.placement)
+        else {
+            return false;
+        };
+        while let Some(c) = self.containers.get(&cid) {
+            if matches!(c.layout, Layout::Niri | Layout::Accordion) {
+                return true;
+            }
+            match c.parent {
+                ContainerParent::Container(pid) => cid = pid,
+                ContainerParent::WorkspaceRoot(_) => break,
+            }
+        }
+        false
     }
 
     pub fn drain_effects(&mut self) -> Vec<PlatformEffect> {

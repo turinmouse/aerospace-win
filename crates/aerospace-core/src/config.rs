@@ -38,6 +38,7 @@ pub const TOP_LEVEL_KEYS: &[&str] = &[
     "focus-follows-mouse",
     "focused-border",
     "cursor-trail",
+    "niri",
     "workspace-to-monitor-force-assignment",
     "on-window-detected",
     "non-empty-workspaces-root-containers-layout-on-startup",
@@ -222,6 +223,53 @@ impl Default for CursorTrailConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NiriCenterFocused {
+    Never,
+    OnOverflow,
+    Always,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NiriConfig {
+    /// Default column width in permille of viewport (500 = 50%, range 150..=1000).
+    pub default_column_width_permille: u32,
+    /// Preset column widths in permille cycled by `resize smart cycle` / `resize width cycle`.
+    pub preset_column_widths_permille: Vec<u32>,
+    /// Viewport centering policy when focusing columns.
+    pub center_focused_column: NiriCenterFocused,
+    /// Smooth horizontal scroll animation duration in milliseconds (0 disables animation).
+    pub animation_duration_ms: u32,
+}
+
+impl Default for NiriConfig {
+    fn default() -> Self {
+        Self {
+            default_column_width_permille: 500,
+            preset_column_widths_permille: vec![333, 500, 667, 1000],
+            center_focused_column: NiriCenterFocused::OnOverflow,
+            animation_duration_ms: 180,
+        }
+    }
+}
+
+impl NiriConfig {
+    pub fn default_column_fraction(&self) -> f64 {
+        (self.default_column_width_permille.clamp(150, 1000) as f64) / 1000.0
+    }
+
+    pub fn preset_fractions(&self) -> Vec<f64> {
+        if self.preset_column_widths_permille.is_empty() {
+            vec![1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0]
+        } else {
+            self.preset_column_widths_permille
+                .iter()
+                .map(|&p| (p.clamp(150, 1000) as f64) / 1000.0)
+                .collect()
+        }
+    }
+}
+
 pub fn parse_hex_color(raw: &str) -> Result<u32, String> {
     let hex = raw
         .strip_prefix('#')
@@ -261,6 +309,7 @@ pub struct Config {
     pub focus_follows_mouse_enabled: bool,
     pub focused_border: FocusedBorderConfig,
     pub cursor_trail: CursorTrailConfig,
+    pub niri: NiriConfig,
     pub workspace_to_monitor_force_assignment: IndexMap<String, Vec<MonitorDescription>>,
     pub on_window_detected: Vec<OnWindowDetectedCallback>,
 }
@@ -291,6 +340,7 @@ impl Config {
             focus_follows_mouse_enabled: false,
             focused_border: FocusedBorderConfig::default(),
             cursor_trail: CursorTrailConfig::default(),
+            niri: NiriConfig::default(),
             workspace_to_monitor_force_assignment: IndexMap::new(),
             on_window_detected: Vec::new(),
         }
@@ -473,8 +523,9 @@ pub fn parse_config_with_env(toml_str: &str, base_env: &IndexMap<String, String>
                     match s {
                         "tiles" | "list" => config.default_root_container_layout = Layout::Tiles,
                         "accordion" => config.default_root_container_layout = Layout::Accordion,
+                        "niri" | "scrolling" => config.default_root_container_layout = Layout::Niri,
                         other => errors.push(format!(
-                            "{key}: Can't parse '{other}'. Possible values: (tiles|accordion)"
+                            "{key}: Can't parse '{other}'. Possible values: (tiles|accordion|niri)"
                         )),
                     }
                 }
@@ -580,6 +631,11 @@ pub fn parse_config_with_env(toml_str: &str, base_env: &IndexMap<String, String>
                     config.cursor_trail = trail;
                 }
             }
+            "niri" => {
+                if let Some(niri) = parse_niri_config(val, &mut errors) {
+                    config.niri = niri;
+                }
+            }
             "workspace-to-monitor-force-assignment" => {
                 config.workspace_to_monitor_force_assignment =
                     parse_workspace_to_monitor_assignment(val, &mut errors);
@@ -661,7 +717,9 @@ pub fn parse_config_with_env(toml_str: &str, base_env: &IndexMap<String, String>
 fn check_supported_toml_types(val: &toml::Value, path: &str, errors: &mut Vec<String>) {
     match val {
         toml::Value::Float(_) => {
-            errors.push(format!("{path}: Unsupported TOML type: float"));
+            if !path.starts_with("niri.") {
+                errors.push(format!("{path}: Unsupported TOML type: float"));
+            }
         }
         toml::Value::Datetime(_) => {
             errors.push(format!("{path}: Unsupported TOML type: datetime"));
@@ -1242,6 +1300,93 @@ fn parse_cursor_trail(
                 }
             }
             unknown => errors.push(format!("cursor-trail.{unknown}: Unknown key")),
+        }
+    }
+    Some(cfg)
+}
+
+fn parse_fraction_permille(v: &toml::Value, path: &str, errors: &mut Vec<String>) -> Option<u32> {
+    match v {
+        toml::Value::Float(f) => {
+            if (0.15..=1.0).contains(f) {
+                Some((*f * 1000.0).round() as u32)
+            } else {
+                errors.push(format!("{path}: Expected fraction in range 0.15..=1.0, got {f}"));
+                None
+            }
+        }
+        toml::Value::Integer(i) => {
+            if *i == 1 {
+                Some(1000)
+            } else if (15..=100).contains(i) {
+                Some((*i as u32) * 10)
+            } else {
+                errors.push(format!(
+                    "{path}: Expected fraction (0.15..=1.0) or percentage (15..=100), got {i}"
+                ));
+                None
+            }
+        }
+        other => {
+            errors.push(format!(
+                "{path}: Expected float (0.15..=1.0) or integer percentage (15..=100), got {}",
+                other.type_str()
+            ));
+            None
+        }
+    }
+}
+
+fn parse_niri_config(val: &toml::Value, errors: &mut Vec<String>) -> Option<NiriConfig> {
+    let table = expect_non_empty_table(val, "niri", errors)?;
+    let mut cfg = NiriConfig::default();
+    for (k, v) in table {
+        let path = format!("niri.{k}");
+        match k.as_str() {
+            "default-column-width" => {
+                if let Some(p) = parse_fraction_permille(v, &path, errors) {
+                    cfg.default_column_width_permille = p;
+                }
+            }
+            "preset-column-widths" => {
+                if let Some(arr) = expect_array(v, &path, errors) {
+                    let mut list = Vec::with_capacity(arr.len());
+                    for (idx, item) in arr.iter().enumerate() {
+                        if let Some(p) =
+                            parse_fraction_permille(item, &format!("{path}[{idx}]"), errors)
+                        {
+                            list.push(p);
+                        }
+                    }
+                    if list.is_empty() {
+                        errors.push(format!("{path}: Must contain at least one preset width"));
+                    } else {
+                        cfg.preset_column_widths_permille = list;
+                    }
+                }
+            }
+            "center-focused-column" => {
+                if let Some(s) = expect_string(v, &path, errors) {
+                    match s {
+                        "never" => cfg.center_focused_column = NiriCenterFocused::Never,
+                        "on-overflow" => cfg.center_focused_column = NiriCenterFocused::OnOverflow,
+                        "always" => cfg.center_focused_column = NiriCenterFocused::Always,
+                        other => errors.push(format!(
+                            "{path}: Can't parse '{other}'. Possible values: (never|on-overflow|always)"
+                        )),
+                    }
+                }
+            }
+            "animation-duration-ms" => {
+                if let Some(n) = expect_int(v, &path, errors) {
+                    if (0..=1000).contains(&n) {
+                        cfg.animation_duration_ms = n as u32;
+                    } else {
+                        errors.push(format!("{path}: Expected integer in range 0..=1000, got {n}"));
+                    }
+                }
+            }
+            unknown => errors.push(format!("niri.{unknown}: Unknown key")),
         }
     }
     Some(cfg)

@@ -355,6 +355,10 @@ unsafe fn is_uipi_blocked_process(pid: u32) -> bool {
 
 /// Computes invisible DWM shadow border margins `(left, top, right, bottom)` so `SetWindowPos`
 /// places the visible frame flush against the exact AeroSpace layout rect.
+pub(crate) unsafe fn dwm_border_insets_for_hwnd(hwnd: HWND) -> (i32, i32, i32, i32) {
+    dwm_border_insets(hwnd)
+}
+
 unsafe fn dwm_border_insets(hwnd: HWND) -> (i32, i32, i32, i32) {
     let mut raw = RECT::default();
     let mut ext = RECT::default();

@@ -78,12 +78,15 @@ pub enum MoveBoundariesAction {
 pub enum LayoutArg {
     Accordion,
     Tiles,
+    Niri,
     Horizontal,
     Vertical,
     HAccordion,
     VAccordion,
     HTiles,
     VTiles,
+    HNiri,
+    VNiri,
     Tiling,
     Floating,
 }
@@ -93,12 +96,15 @@ impl LayoutArg {
         Some(match s {
             "accordion" => Self::Accordion,
             "tiles" | "list" => Self::Tiles,
+            "niri" | "scrolling" => Self::Niri,
             "horizontal" => Self::Horizontal,
             "vertical" => Self::Vertical,
             "h_accordion" => Self::HAccordion,
             "v_accordion" => Self::VAccordion,
             "h_tiles" | "h_list" => Self::HTiles,
             "v_tiles" | "v_list" => Self::VTiles,
+            "h_niri" | "h_scrolling" => Self::HNiri,
+            "v_niri" | "v_scrolling" => Self::VNiri,
             "tiling" => Self::Tiling,
             "floating" => Self::Floating,
             _ => return None,
@@ -155,6 +161,7 @@ pub enum ResizeUnits {
     Set(u32),
     Add(u32),
     Subtract(u32),
+    CyclePreset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2127,7 +2134,9 @@ fn parse_resize(rest: &[String]) -> Result<CmdArgs, ParseCmdError> {
             )))
         }
     };
-    let units = if let Some(n) = pos[1].strip_prefix('+') {
+    let units = if pos[1] == "cycle" {
+        ResizeUnits::CyclePreset
+    } else if let Some(n) = pos[1].strip_prefix('+') {
         ResizeUnits::Add(
             n.parse::<u32>()
                 .map_err(|_| ParseCmdError::Err(format!("Can't parse units '{}'", pos[1])))?,

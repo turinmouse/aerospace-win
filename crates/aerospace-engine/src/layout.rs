@@ -1,5 +1,5 @@
-use crate::tree::{ContainerId, PlatformEffect, TilingChild, WindowPlacement, WmState};
-use aerospace_core::config::ResolvedGaps;
+use crate::tree::{ContainerId, PlatformEffect, ScrollMove, TilingChild, WindowPlacement, WmState};
+use aerospace_core::config::{NiriCenterFocused, ResolvedGaps};
 use aerospace_core::model::{Layout, MonitorInfo, Orientation, Point, Rect, WindowId};
 
 pub fn padded_monitor_rect(monitor: &MonitorInfo, gaps: ResolvedGaps) -> Rect {
@@ -53,7 +53,9 @@ pub fn apply_layout(state: &mut WmState) {
             padded.height,
             padded,
             mon_info,
+            &sorted_monitors,
             gaps,
+            None,
         );
 
         for wid in ws.floating_windows {
@@ -92,7 +94,9 @@ fn layout_container(
     height: f64,
     virtual_rect: Rect,
     monitor: &MonitorInfo,
+    all_monitors: &[MonitorInfo],
     gaps: ResolvedGaps,
+    mut scroll_collect: Option<&mut Vec<(WindowId, Rect, Rect)>>,
 ) {
     let Some(container) = state.containers.get(&cid).cloned() else {
         return;
@@ -162,7 +166,9 @@ fn layout_container(
                     child_h,
                     child_virtual,
                     monitor,
+                    all_monitors,
                     gaps,
+                    scroll_collect.as_deref_mut(),
                 );
 
                 point = point.adding_offset(orientation, w_i);
@@ -214,10 +220,366 @@ fn layout_container(
                     child_h,
                     virtual_rect,
                     monitor,
+                    all_monitors,
                     gaps,
+                    scroll_collect.as_deref_mut(),
                 );
             }
         }
+        Layout::Niri => {
+            layout_niri_container(
+                state,
+                cid,
+                &container,
+                origin,
+                width,
+                height,
+                monitor,
+                all_monitors,
+                gaps,
+            );
+        }
+    }
+}
+
+fn has_adjacent_monitor(
+    monitor: &MonitorInfo,
+    all_monitors: &[MonitorInfo],
+    orientation: Orientation,
+    positive: bool,
+) -> bool {
+    for other in all_monitors {
+        if other.id == monitor.id {
+            continue;
+        }
+        match orientation {
+            Orientation::Horizontal => {
+                let y_overlap = other.rect.min_y() < monitor.rect.max_y()
+                    && other.rect.max_y() > monitor.rect.min_y();
+                if !y_overlap {
+                    continue;
+                }
+                let touching = if positive {
+                    (other.rect.min_x() - monitor.rect.max_x()).abs() <= 4.0
+                } else {
+                    (monitor.rect.min_x() - other.rect.max_x()).abs() <= 4.0
+                };
+                if touching {
+                    return true;
+                }
+            }
+            Orientation::Vertical => {
+                let x_overlap = other.rect.min_x() < monitor.rect.max_x()
+                    && other.rect.max_x() > monitor.rect.min_x();
+                if !x_overlap {
+                    continue;
+                }
+                let touching = if positive {
+                    (other.rect.min_y() - monitor.rect.max_y()).abs() <= 4.0
+                } else {
+                    (monitor.rect.min_y() - other.rect.max_y()).abs() <= 4.0
+                };
+                if touching {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn shift_rect(r: Rect, orientation: Orientation, delta: f64) -> Rect {
+    match orientation {
+        Orientation::Horizontal => Rect::new(r.x + delta, r.y, r.width, r.height),
+        Orientation::Vertical => Rect::new(r.x, r.y + delta, r.width, r.height),
+    }
+}
+
+fn child_contains_window(state: &WmState, child: TilingChild, target: WindowId) -> bool {
+    match child {
+        TilingChild::Window(wid) => wid == target,
+        TilingChild::Container(sub) => state.containers.get(&sub).is_some_and(|c| {
+            c.children
+                .iter()
+                .any(|&ch| child_contains_window(state, ch, target))
+        }),
+    }
+}
+
+fn collect_leaf_windows(state: &WmState, child: TilingChild, out: &mut Vec<WindowId>) {
+    match child {
+        TilingChild::Window(wid) => out.push(wid),
+        TilingChild::Container(sub) => {
+            if let Some(c) = state.containers.get(&sub) {
+                for &ch in &c.children {
+                    collect_leaf_windows(state, ch, out);
+                }
+            }
+        }
+    }
+}
+
+fn is_window_in_pending_scroll(state: &WmState, wid: WindowId) -> bool {
+    state.pending_effects.iter().any(|eff| match eff {
+        PlatformEffect::AnimateScroll {
+            moves, hide_after, ..
+        } => moves.iter().any(|m| m.window_id == wid) || hide_after.contains(&wid),
+        _ => false,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_niri_container(
+    state: &mut WmState,
+    cid: ContainerId,
+    container: &crate::tree::TilingContainer,
+    origin: Point,
+    width: f64,
+    height: f64,
+    monitor: &MonitorInfo,
+    all_monitors: &[MonitorInfo],
+    gaps: ResolvedGaps,
+) {
+    let n = container.children.len();
+    if n == 0 {
+        return;
+    }
+
+    let orientation = container.orientation;
+    let viewport = match orientation {
+        Orientation::Horizontal => width.max(1.0),
+        Orientation::Vertical => height.max(1.0),
+    };
+    let gap = match orientation {
+        Orientation::Horizontal => gaps.inner_horizontal as f64,
+        Orientation::Vertical => gaps.inner_vertical as f64,
+    };
+    let default_frac = state.config.niri.default_column_fraction();
+
+    let mut col_w = Vec::with_capacity(n);
+    let mut col_start = Vec::with_capacity(n);
+    let mut col_end = Vec::with_capacity(n);
+    let mut cursor = 0.0f64;
+
+    for (i, &child) in container.children.iter().enumerate() {
+        let frac = container
+            .niri_fractions
+            .get(&child)
+            .copied()
+            .unwrap_or(default_frac)
+            .clamp(0.15, 1.0);
+        let w_i = if frac >= 0.999 {
+            viewport
+        } else {
+            (viewport * frac - gap * (1.0 - frac)).max(120.0).min(viewport)
+        };
+        if i > 0 {
+            cursor += gap;
+        }
+        col_start.push(cursor);
+        cursor += w_i;
+        col_end.push(cursor);
+        col_w.push(w_i);
+    }
+    let total_w = cursor;
+
+    // Prefer the column containing the currently focused window, falling back to container MRU.
+    let mru_idx = state
+        .focus
+        .window_id
+        .and_then(|fwid| {
+            container
+                .children
+                .iter()
+                .position(|&ch| child_contains_window(state, ch, fwid))
+        })
+        .or_else(|| {
+            container
+                .effective_mru_child()
+                .and_then(|m| container.child_index(m))
+        })
+        .unwrap_or(0);
+
+    let f_start = col_start[mru_idx];
+    let f_end = col_end[mru_idx];
+    let f_center = (f_start + f_end) * 0.5;
+    let max_scroll = (total_w - viewport).max(0.0);
+    let prev_scroll = container.scroll_offset;
+
+    let target_scroll = match state.config.niri.center_focused_column {
+        NiriCenterFocused::Always => f_center - viewport * 0.5,
+        NiriCenterFocused::OnOverflow => {
+            if total_w <= viewport + 0.5 {
+                0.0
+            } else {
+                (f_center - viewport * 0.5).clamp(0.0, max_scroll)
+            }
+        }
+        NiriCenterFocused::Never => {
+            let mut s = prev_scroll.clamp(0.0, max_scroll);
+            if f_start < s {
+                s = f_start;
+            } else if f_end > s + viewport {
+                s = (f_end - viewport).clamp(0.0, max_scroll);
+            }
+            s
+        }
+    };
+
+    let scroll_delta = target_scroll - prev_scroll;
+    let duration_ms = state.config.niri.animation_duration_ms;
+
+    // Skip scroll animation if any leaf inside this container is currently fullscreen.
+    let mut all_leaves = Vec::new();
+    for &ch in &container.children {
+        collect_leaf_windows(state, ch, &mut all_leaves);
+    }
+    let has_fullscreen = all_leaves.iter().any(|wid| {
+        state
+            .windows
+            .get(wid)
+            .is_some_and(|w| w.is_fullscreen && state.most_recent_window_in_workspace(&w.workspace) == Some(*wid))
+    });
+
+    let should_animate =
+        duration_ms > 0 && container.niri_scroll_initialized && scroll_delta.abs() > 1.0 && !has_fullscreen;
+
+    if let Some(c_mut) = state.containers.get_mut(&cid) {
+        c_mut.scroll_offset = target_scroll;
+        c_mut.niri_scroll_initialized = true;
+    }
+
+    let has_neighbor_neg = has_adjacent_monitor(monitor, all_monitors, orientation, false);
+    let has_neighbor_pos = has_adjacent_monitor(monitor, all_monitors, orientation, true);
+
+    let mut scroll_moves: Vec<ScrollMove> = Vec::new();
+    let mut hide_after: Vec<WindowId> = Vec::new();
+
+    for (i, &child) in container.children.iter().enumerate() {
+        let s0 = col_start[i] - target_scroll;
+        let s1 = col_end[i] - target_scroll;
+
+        let mut visible = s1 > 1.0 && s0 < viewport - 1.0;
+        if visible
+            && i != mru_idx
+            && ((s0 < -1.0 && has_neighbor_neg) || (s1 > viewport + 1.0 && has_neighbor_pos))
+        {
+            visible = false;
+        }
+
+        let (child_point, child_w, child_h, child_virtual) = match orientation {
+            Orientation::Horizontal => (
+                Point::new(origin.x + s0, origin.y),
+                col_w[i].max(1.0),
+                height.max(1.0),
+                Rect::new(origin.x + col_start[i], origin.y, col_w[i], height),
+            ),
+            Orientation::Vertical => (
+                Point::new(origin.x, origin.y + s0),
+                width.max(1.0),
+                col_w[i].max(1.0),
+                Rect::new(origin.x, origin.y + col_start[i], width, col_w[i]),
+            ),
+        };
+
+        if visible {
+            if should_animate {
+                let mut collected: Vec<(WindowId, Rect, Rect)> = Vec::new();
+                layout_child(
+                    state,
+                    child,
+                    child_point,
+                    child_w,
+                    child_h,
+                    child_virtual,
+                    monitor,
+                    all_monitors,
+                    gaps,
+                    Some(&mut collected),
+                );
+                for (wid, physical, v_rect) in collected {
+                    let (was_hidden, prev_rect) = state
+                        .windows
+                        .get(&wid)
+                        .map(|w| (w.is_hidden, w.last_applied_physical_rect))
+                        .unwrap_or((false, None));
+                    let from = if !was_hidden {
+                        prev_rect.unwrap_or_else(|| shift_rect(physical, orientation, scroll_delta))
+                    } else {
+                        shift_rect(physical, orientation, scroll_delta)
+                    };
+                    if let Some(w_mut) = state.windows.get_mut(&wid) {
+                        w_mut.last_applied_virtual_rect = Some(v_rect);
+                        w_mut.last_applied_physical_rect = Some(physical);
+                        w_mut.is_hidden = false;
+                    }
+                    scroll_moves.push(ScrollMove {
+                        window_id: wid,
+                        from,
+                        to: physical,
+                        show_first: was_hidden,
+                    });
+                }
+            } else {
+                layout_child(
+                    state,
+                    child,
+                    child_point,
+                    child_w,
+                    child_h,
+                    child_virtual,
+                    monitor,
+                    all_monitors,
+                    gaps,
+                    None,
+                );
+            }
+        } else {
+            let mut leaves = Vec::new();
+            collect_leaf_windows(state, child, &mut leaves);
+            let crosses_shared_seam =
+                (s0 < -1.0 && has_neighbor_neg) || (s1 > viewport + 1.0 && has_neighbor_pos);
+            for wid in leaves {
+                let (was_hidden, prev_rect) = state
+                    .windows
+                    .get(&wid)
+                    .map(|w| (w.is_hidden, w.last_applied_physical_rect))
+                    .unwrap_or((true, None));
+                if let Some(w_mut) = state.windows.get_mut(&wid) {
+                    w_mut.is_hidden = true;
+                    w_mut.last_applied_physical_rect = None;
+                    w_mut.last_applied_virtual_rect = Some(child_virtual);
+                }
+                if !was_hidden {
+                    if should_animate && !crosses_shared_seam {
+                        if let Some(prev) = prev_rect {
+                            let offscreen_to = shift_rect(prev, orientation, -scroll_delta);
+                            scroll_moves.push(ScrollMove {
+                                window_id: wid,
+                                from: prev,
+                                to: offscreen_to,
+                                show_first: false,
+                            });
+                            hide_after.push(wid);
+                            continue;
+                        }
+                    }
+                    if !is_window_in_pending_scroll(state, wid) {
+                        state
+                            .pending_effects
+                            .push(PlatformEffect::HideWindow { window_id: wid });
+                    }
+                }
+            }
+        }
+    }
+
+    if should_animate && !scroll_moves.is_empty() {
+        state.pending_effects.push(PlatformEffect::AnimateScroll {
+            moves: scroll_moves,
+            hide_after,
+            duration_ms,
+        });
     }
 }
 
@@ -230,11 +592,24 @@ fn layout_child(
     height: f64,
     virtual_rect: Rect,
     monitor: &MonitorInfo,
+    all_monitors: &[MonitorInfo],
     gaps: ResolvedGaps,
+    mut scroll_collect: Option<&mut Vec<(WindowId, Rect, Rect)>>,
 ) {
     match child {
         TilingChild::Container(sub_id) => {
-            layout_container(state, sub_id, point, width, height, virtual_rect, monitor, gaps);
+            layout_container(
+                state,
+                sub_id,
+                point,
+                width,
+                height,
+                virtual_rect,
+                monitor,
+                all_monitors,
+                gaps,
+                scroll_collect,
+            );
         }
         TilingChild::Window(wid) => {
             let Some(w) = state.windows.get(&wid) else {
@@ -256,6 +631,13 @@ fn layout_child(
                 Rect::new(point.x, point.y, width, height)
             };
 
+            if let Some(ref mut collected) = scroll_collect {
+                if !is_fs {
+                    collected.push((wid, physical, virtual_rect));
+                    return;
+                }
+            }
+
             if let Some(w_mut) = state.windows.get_mut(&wid) {
                 w_mut.last_applied_virtual_rect = Some(virtual_rect);
                 w_mut.last_applied_physical_rect = if is_fs { None } else { Some(physical) };
@@ -263,6 +645,10 @@ fn layout_child(
                     w_mut.is_fullscreen = false;
                 }
                 w_mut.is_hidden = false;
+            }
+
+            if is_window_in_pending_scroll(state, wid) {
+                return;
             }
 
             if was_hidden {
