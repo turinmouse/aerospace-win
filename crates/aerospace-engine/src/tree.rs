@@ -210,6 +210,7 @@ pub struct ScrollMove {
 pub enum PlatformEffect {
     SetWindowRect { window_id: WindowId, rect: Rect },
     AnimateScroll {
+        viewport: Rect,
         moves: Vec<ScrollMove>,
         hide_after: Vec<WindowId>,
         duration_ms: u32,
@@ -586,6 +587,16 @@ impl WmState {
     }
 
     pub fn set_focus(&mut self, workspace: String, window_id: Option<WindowId>) {
+        self.set_focus_inner(workspace, window_id, true);
+    }
+
+    /// Syncs focus state in response to an OS-initiated foreground change without echoing
+    /// `PlatformEffect::FocusWindow` back to Windows (which would create a feedback loop).
+    pub fn sync_os_focus(&mut self, workspace: String, window_id: WindowId) {
+        self.set_focus_inner(workspace, Some(window_id), false);
+    }
+
+    fn set_focus_inner(&mut self, workspace: String, window_id: Option<WindowId>, emit_os_focus: bool) {
         let prev_focus = self.focus.clone();
         let prev_ws = prev_focus.workspace.clone();
         let prev_mon = prev_focus.monitor_id;
@@ -621,8 +632,10 @@ impl WmState {
         }
         self.focus = new_focus.clone();
 
-        if let Some(wid) = resolved_win {
-            self.pending_effects.push(PlatformEffect::FocusWindow { window_id: wid });
+        if emit_os_focus {
+            if let Some(wid) = resolved_win {
+                self.pending_effects.push(PlatformEffect::FocusWindow { window_id: wid });
+            }
         }
 
         // Emit events and trigger focus callbacks (guarded against recursion).
@@ -726,22 +739,43 @@ impl WmState {
             WindowPlacement::Floating
         } else {
             let root_id = self.workspaces[&target_ws].root_container;
-            // Insert alongside focused tiled window if in same workspace, else root.
-            let target_container = self
-                .focus
-                .window_id
-                .and_then(|fid| self.windows.get(&fid))
-                .filter(|fw| fw.workspace == target_ws)
-                .and_then(|fw| match fw.placement {
-                    WindowPlacement::Tiled(cid) => Some(cid),
-                    _ => None,
-                })
-                .unwrap_or(root_id);
-            self.containers
-                .get_mut(&target_container)
-                .unwrap()
-                .insert_child(TilingChild::Window(snap.id), None, None);
-            WindowPlacement::Tiled(target_container)
+            let root_is_niri = self
+                .containers
+                .get(&root_id)
+                .is_some_and(|c| c.layout == Layout::Niri);
+            if root_is_niri {
+                // In Niri mode, new windows always open as a new column immediately to the right
+                // of the focused column (never crammed into a vertical stack).
+                let insert_idx = self.focus.window_id.and_then(|fid| {
+                    let focused_root_child = self.ancestor_direct_child_of(fid, root_id)?;
+                    self.containers
+                        .get(&root_id)
+                        .and_then(|c| c.child_index(focused_root_child))
+                        .map(|idx| idx + 1)
+                });
+                self.containers
+                    .get_mut(&root_id)
+                    .unwrap()
+                    .insert_child(TilingChild::Window(snap.id), insert_idx, None);
+                WindowPlacement::Tiled(root_id)
+            } else {
+                // Insert alongside focused tiled window if in same workspace, else root.
+                let target_container = self
+                    .focus
+                    .window_id
+                    .and_then(|fid| self.windows.get(&fid))
+                    .filter(|fw| fw.workspace == target_ws)
+                    .and_then(|fw| match fw.placement {
+                        WindowPlacement::Tiled(cid) => Some(cid),
+                        _ => None,
+                    })
+                    .unwrap_or(root_id);
+                self.containers
+                    .get_mut(&target_container)
+                    .unwrap()
+                    .insert_child(TilingChild::Window(snap.id), None, None);
+                WindowPlacement::Tiled(target_container)
+            }
         };
 
         self.windows.insert(
@@ -1080,7 +1114,15 @@ impl WmState {
         }
 
         // Root container with single child that is a TilingContainer: adopt its children, layout, orientation.
+        // Preserve Layout::Niri roots so consuming all windows into a single vertical column stays in Niri mode.
         if is_root {
+            if self
+                .containers
+                .get(&cid)
+                .is_some_and(|c| c.layout == Layout::Niri)
+            {
+                return;
+            }
             loop {
                 let sole_sub = self.containers.get(&cid).and_then(|c| {
                     if c.children.len() == 1 {
@@ -1122,8 +1164,15 @@ impl WmState {
         if let Some((parent_id, only_child)) = hoist_info {
             let parent_mru = self.containers.get(&parent_id).and_then(|p| p.mru_child);
             if let Some(parent) = self.containers.get_mut(&parent_id) {
+                let prev_niri_frac = parent
+                    .niri_fractions
+                    .get(&TilingChild::Container(cid))
+                    .copied();
                 if let Some((idx, weight)) = parent.remove_child(TilingChild::Container(cid)) {
                     parent.insert_child(only_child, Some(idx), Some(weight));
+                    if let Some(frac) = prev_niri_frac {
+                        parent.niri_fractions.insert(only_child, frac);
+                    }
                     if parent_mru != Some(TilingChild::Container(cid)) {
                         parent.mru_child = parent_mru;
                     } else {
@@ -1177,6 +1226,26 @@ impl WmState {
         for sub in subs {
             self.normalize_opposite_orientation(sub, Some(my_orientation));
         }
+    }
+
+    fn ancestor_direct_child_of(&self, wid: WindowId, ancestor_cid: ContainerId) -> Option<TilingChild> {
+        let Some(WindowPlacement::Tiled(mut cid)) = self.windows.get(&wid).map(|w| w.placement)
+        else {
+            return None;
+        };
+        if cid == ancestor_cid {
+            return Some(TilingChild::Window(wid));
+        }
+        while let Some(c) = self.containers.get(&cid) {
+            match c.parent {
+                ContainerParent::Container(pid) if pid == ancestor_cid => {
+                    return Some(TilingChild::Container(cid));
+                }
+                ContainerParent::Container(pid) => cid = pid,
+                ContainerParent::WorkspaceRoot(_) => return None,
+            }
+        }
+        None
     }
 
     pub fn window_is_in_focus_sensitive_layout(&self, wid: WindowId) -> bool {

@@ -177,8 +177,10 @@ impl ExecConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FocusedBorderConfig {
     pub enabled: bool,
-    /// RGB color as 0x00RRGGBB.
+    /// Focused window border RGB color as 0x00RRGGBB.
     pub color: u32,
+    /// Unfocused window border RGB color as 0x00RRGGBB.
+    pub unfocused_color: u32,
     pub width: u32,
     pub radius: u32,
     pub show_in_fullscreen: bool,
@@ -189,6 +191,7 @@ impl Default for FocusedBorderConfig {
         Self {
             enabled: true,
             color: 0x7C8FA6,
+            unfocused_color: 0x3E4652,
             width: 3,
             radius: 8,
             show_in_fullscreen: false,
@@ -1208,6 +1211,14 @@ fn parse_focused_border(
                 if let Some(s) = expect_string(v, &path, errors) {
                     match parse_hex_color(s) {
                         Ok(c) => cfg.color = c,
+                        Err(e) => errors.push(format!("{path}: {e}")),
+                    }
+                }
+            }
+            "unfocused-color" => {
+                if let Some(s) = expect_string(v, &path, errors) {
+                    match parse_hex_color(s) {
+                        Ok(c) => cfg.unfocused_color = c,
                         Err(e) => errors.push(format!("{path}: {e}")),
                     }
                 }

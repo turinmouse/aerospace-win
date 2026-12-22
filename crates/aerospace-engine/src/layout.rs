@@ -80,6 +80,7 @@ pub fn apply_layout(state: &mut WmState) {
     for wid in to_hide {
         if let Some(w) = state.windows.get_mut(&wid) {
             w.is_hidden = true;
+            w.last_applied_physical_rect = None;
         }
         state.pending_effects.push(PlatformEffect::HideWindow { window_id: wid });
     }
@@ -441,8 +442,7 @@ fn layout_niri_container(
             .is_some_and(|w| w.is_fullscreen && state.most_recent_window_in_workspace(&w.workspace) == Some(*wid))
     });
 
-    let should_animate =
-        duration_ms > 0 && container.niri_scroll_initialized && scroll_delta.abs() > 1.0 && !has_fullscreen;
+    let can_animate = duration_ms > 0 && container.niri_scroll_initialized && !has_fullscreen;
 
     if let Some(c_mut) = state.containers.get_mut(&cid) {
         c_mut.scroll_offset = target_scroll;
@@ -452,8 +452,88 @@ fn layout_niri_container(
     let has_neighbor_neg = has_adjacent_monitor(monitor, all_monitors, orientation, false);
     let has_neighbor_pos = has_adjacent_monitor(monitor, all_monitors, orientation, true);
 
-    let mut scroll_moves: Vec<ScrollMove> = Vec::new();
-    let mut hide_after: Vec<WindowId> = Vec::new();
+    if !can_animate {
+        for (i, &child) in container.children.iter().enumerate() {
+            let s0 = col_start[i] - target_scroll;
+            let s1 = col_end[i] - target_scroll;
+
+            let mut visible = s1 > 1.0 && s0 < viewport - 1.0;
+            if visible
+                && i != mru_idx
+                && ((s0 < -1.0 && has_neighbor_neg) || (s1 > viewport + 1.0 && has_neighbor_pos))
+            {
+                visible = false;
+            }
+
+            let (child_point, child_w, child_h, child_virtual) = match orientation {
+                Orientation::Horizontal => (
+                    Point::new(origin.x + s0, origin.y),
+                    col_w[i].max(1.0),
+                    height.max(1.0),
+                    Rect::new(origin.x + col_start[i], origin.y, col_w[i], height),
+                ),
+                Orientation::Vertical => (
+                    Point::new(origin.x, origin.y + s0),
+                    width.max(1.0),
+                    col_w[i].max(1.0),
+                    Rect::new(origin.x, origin.y + col_start[i], width, col_w[i]),
+                ),
+            };
+
+            if visible {
+                layout_child(
+                    state,
+                    child,
+                    child_point,
+                    child_w,
+                    child_h,
+                    child_virtual,
+                    monitor,
+                    all_monitors,
+                    gaps,
+                    None,
+                );
+            } else {
+                let mut leaves = Vec::new();
+                collect_leaf_windows(state, child, &mut leaves);
+                for wid in leaves {
+                    let was_hidden = state.windows.get(&wid).map(|w| w.is_hidden).unwrap_or(true);
+                    if let Some(w_mut) = state.windows.get_mut(&wid) {
+                        w_mut.is_hidden = true;
+                        w_mut.last_applied_physical_rect = None;
+                        w_mut.last_applied_virtual_rect = Some(child_virtual);
+                    }
+                    if !was_hidden && !is_window_in_pending_scroll(state, wid) {
+                        state
+                            .pending_effects
+                            .push(PlatformEffect::HideWindow { window_id: wid });
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    struct PlannedVisible {
+        wid: WindowId,
+        from: Rect,
+        to: Rect,
+        virtual_rect: Rect,
+        was_hidden: bool,
+        had_prev: bool,
+        changed: bool,
+    }
+    struct PlannedHidden {
+        wid: WindowId,
+        virtual_rect: Rect,
+        offscreen_to: Rect,
+        was_hidden: bool,
+        prev_rect: Option<Rect>,
+        crosses_shared_seam: bool,
+    }
+
+    let mut planned_visible: Vec<PlannedVisible> = Vec::new();
+    let mut planned_hidden: Vec<PlannedHidden> = Vec::new();
 
     for (i, &child) in container.children.iter().enumerate() {
         let s0 = col_start[i] - target_scroll;
@@ -483,104 +563,165 @@ fn layout_niri_container(
         };
 
         if visible {
-            if should_animate {
-                let mut collected: Vec<(WindowId, Rect, Rect)> = Vec::new();
-                layout_child(
-                    state,
-                    child,
-                    child_point,
-                    child_w,
-                    child_h,
-                    child_virtual,
-                    monitor,
-                    all_monitors,
-                    gaps,
-                    Some(&mut collected),
-                );
-                for (wid, physical, v_rect) in collected {
-                    let (was_hidden, prev_rect) = state
-                        .windows
-                        .get(&wid)
-                        .map(|w| (w.is_hidden, w.last_applied_physical_rect))
-                        .unwrap_or((false, None));
-                    let from = if !was_hidden {
-                        prev_rect.unwrap_or_else(|| shift_rect(physical, orientation, scroll_delta))
-                    } else {
-                        shift_rect(physical, orientation, scroll_delta)
-                    };
-                    if let Some(w_mut) = state.windows.get_mut(&wid) {
-                        w_mut.last_applied_virtual_rect = Some(v_rect);
-                        w_mut.last_applied_physical_rect = Some(physical);
-                        w_mut.is_hidden = false;
-                    }
-                    scroll_moves.push(ScrollMove {
-                        window_id: wid,
-                        from,
-                        to: physical,
-                        show_first: was_hidden,
-                    });
-                }
-            } else {
-                layout_child(
-                    state,
-                    child,
-                    child_point,
-                    child_w,
-                    child_h,
-                    child_virtual,
-                    monitor,
-                    all_monitors,
-                    gaps,
-                    None,
-                );
+            let mut collected: Vec<(WindowId, Rect, Rect)> = Vec::new();
+            layout_child(
+                state,
+                child,
+                child_point,
+                child_w,
+                child_h,
+                child_virtual,
+                monitor,
+                all_monitors,
+                gaps,
+                Some(&mut collected),
+            );
+            for (wid, physical, v_rect) in collected {
+                let (was_hidden, prev_rect, prev_virtual) = state
+                    .windows
+                    .get(&wid)
+                    .map(|w| {
+                        (
+                            w.is_hidden,
+                            w.last_applied_physical_rect,
+                            w.last_applied_virtual_rect,
+                        )
+                    })
+                    .unwrap_or((false, None, None));
+                let from = if !was_hidden {
+                    prev_rect.unwrap_or_else(|| shift_rect(physical, orientation, scroll_delta))
+                } else if let Some(pv) = prev_virtual {
+                    shift_rect(pv, orientation, -prev_scroll)
+                } else {
+                    shift_rect(physical, orientation, scroll_delta)
+                };
+                let changed = was_hidden
+                    || prev_rect.is_some_and(|p| rects_differ(p, physical));
+                planned_visible.push(PlannedVisible {
+                    wid,
+                    from,
+                    to: physical,
+                    virtual_rect: v_rect,
+                    was_hidden,
+                    had_prev: prev_rect.is_some(),
+                    changed,
+                });
             }
         } else {
             let mut leaves = Vec::new();
             collect_leaf_windows(state, child, &mut leaves);
             let crosses_shared_seam =
                 (s0 < -1.0 && has_neighbor_neg) || (s1 > viewport + 1.0 && has_neighbor_pos);
+            let offscreen_to = Rect::new(child_point.x, child_point.y, child_w, child_h);
             for wid in leaves {
                 let (was_hidden, prev_rect) = state
                     .windows
                     .get(&wid)
                     .map(|w| (w.is_hidden, w.last_applied_physical_rect))
                     .unwrap_or((true, None));
-                if let Some(w_mut) = state.windows.get_mut(&wid) {
-                    w_mut.is_hidden = true;
-                    w_mut.last_applied_physical_rect = None;
-                    w_mut.last_applied_virtual_rect = Some(child_virtual);
-                }
-                if !was_hidden {
-                    if should_animate && !crosses_shared_seam {
-                        if let Some(prev) = prev_rect {
-                            let offscreen_to = shift_rect(prev, orientation, -scroll_delta);
-                            scroll_moves.push(ScrollMove {
-                                window_id: wid,
-                                from: prev,
-                                to: offscreen_to,
-                                show_first: false,
-                            });
-                            hide_after.push(wid);
-                            continue;
-                        }
-                    }
-                    if !is_window_in_pending_scroll(state, wid) {
-                        state
-                            .pending_effects
-                            .push(PlatformEffect::HideWindow { window_id: wid });
-                    }
-                }
+                planned_hidden.push(PlannedHidden {
+                    wid,
+                    virtual_rect: child_virtual,
+                    offscreen_to,
+                    was_hidden,
+                    prev_rect,
+                    crosses_shared_seam,
+                });
             }
         }
     }
 
-    if should_animate && !scroll_moves.is_empty() {
-        state.pending_effects.push(PlatformEffect::AnimateScroll {
-            moves: scroll_moves,
-            hide_after,
-            duration_ms,
-        });
+    let any_leaving = planned_hidden.iter().any(|h| !h.was_hidden);
+    let any_existing_changed = planned_visible.iter().any(|v| v.changed);
+    let should_animate = scroll_delta.abs() > 1.0 || any_existing_changed || any_leaving;
+
+    if should_animate {
+        let mut scroll_moves: Vec<ScrollMove> = Vec::with_capacity(planned_visible.len());
+        let mut hide_after: Vec<WindowId> = Vec::new();
+
+        for v in planned_visible {
+            if let Some(w_mut) = state.windows.get_mut(&v.wid) {
+                w_mut.last_applied_virtual_rect = Some(v.virtual_rect);
+                w_mut.last_applied_physical_rect = Some(v.to);
+                w_mut.is_hidden = false;
+            }
+            scroll_moves.push(ScrollMove {
+                window_id: v.wid,
+                from: v.from,
+                to: v.to,
+                show_first: v.was_hidden,
+            });
+        }
+
+        for h in planned_hidden {
+            if let Some(w_mut) = state.windows.get_mut(&h.wid) {
+                w_mut.is_hidden = true;
+                w_mut.last_applied_physical_rect = None;
+                w_mut.last_applied_virtual_rect = Some(h.virtual_rect);
+            }
+            if !h.was_hidden {
+                if !h.crosses_shared_seam {
+                    if let Some(prev) = h.prev_rect {
+                        scroll_moves.push(ScrollMove {
+                            window_id: h.wid,
+                            from: prev,
+                            to: h.offscreen_to,
+                            show_first: false,
+                        });
+                        hide_after.push(h.wid);
+                        continue;
+                    }
+                }
+                if !is_window_in_pending_scroll(state, h.wid) {
+                    state
+                        .pending_effects
+                        .push(PlatformEffect::HideWindow { window_id: h.wid });
+                }
+            }
+        }
+
+        if !scroll_moves.is_empty() {
+            state.pending_effects.push(PlatformEffect::AnimateScroll {
+                viewport: monitor.visible_rect,
+                moves: scroll_moves,
+                hide_after,
+                duration_ms,
+            });
+        }
+    } else {
+        for v in planned_visible {
+            if let Some(w_mut) = state.windows.get_mut(&v.wid) {
+                w_mut.last_applied_virtual_rect = Some(v.virtual_rect);
+                w_mut.last_applied_physical_rect = Some(v.to);
+                w_mut.is_hidden = false;
+            }
+            if (!v.had_prev || v.was_hidden) && !is_window_in_pending_scroll(state, v.wid) {
+                if v.was_hidden {
+                    state
+                        .pending_effects
+                        .push(PlatformEffect::ShowWindow { window_id: v.wid });
+                }
+                state.pending_effects.push(PlatformEffect::SetWindowRect {
+                    window_id: v.wid,
+                    rect: v.to,
+                });
+            }
+        }
+        for h in planned_hidden {
+            if let Some(w_mut) = state.windows.get_mut(&h.wid) {
+                w_mut.is_hidden = true;
+                w_mut.last_applied_physical_rect = None;
+                w_mut.last_applied_virtual_rect = Some(h.virtual_rect);
+            }
+        }
     }
+}
+
+fn rects_differ(a: Rect, b: Rect) -> bool {
+    (a.x - b.x).abs() > 1.0
+        || (a.y - b.y).abs() > 1.0
+        || (a.width - b.width).abs() > 1.0
+        || (a.height - b.height).abs() > 1.0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -740,6 +881,11 @@ fn layout_floating_window(
             state.pending_effects.push(PlatformEffect::SetWindowRect {
                 window_id: wid,
                 rect: projected,
+            });
+        } else if w.is_hidden {
+            state.pending_effects.push(PlatformEffect::SetWindowRect {
+                window_id: wid,
+                rect: cur_rect,
             });
         }
     }

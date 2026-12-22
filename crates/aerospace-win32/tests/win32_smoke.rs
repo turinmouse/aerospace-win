@@ -1,17 +1,18 @@
 use aerospace_core::keys::KeyCode;
 use aerospace_core::model::{Point, Rect};
-use aerospace_win32::border::{is_rect_native_fullscreen, render_rounded_border_bgra};
+use aerospace_win32::border::{is_rect_native_fullscreen, render_rounded_border_band};
 use aerospace_win32::cursor_trail::{
     render_kitty_quad_bgra, render_kitty_quad_into_u32, KittyCursorTrail,
 };
 use aerospace_win32::hotkeys::vk_to_keycode;
 use aerospace_win32::monitors::enumerate_monitors;
-use aerospace_win32::scroll_animator::niri_ease_out;
+use aerospace_win32::scroll_animator::{compute_clipped_thumbnail_rects, niri_ease_out};
 use aerospace_win32::tray::render_text_icon_bgra;
 use aerospace_win32::windows_api::{
-    are_bounds_capturable, enumerate_windows, should_float_window,
+    are_bounds_capturable, enumerate_windows, should_float_window, validate_dwm_insets,
 };
 use std::collections::HashSet;
+use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_H, VK_OEM_1, VK_OEM_2, VK_RETURN};
 
 #[test]
@@ -35,22 +36,26 @@ fn vk_mapping_matches_aerospace_keycodes() {
 }
 
 #[test]
-fn rounded_border_renderer_is_hollow_and_colored() {
-    let w = 100usize;
-    let h = 80usize;
-    let bgra = render_rounded_border_bgra(w, h, 4, 8, 0x3B82F6, 255);
-    assert_eq!(bgra.len(), w * h * 4);
+fn per_window_rounded_border_renderer_and_native_fullscreen_detection() {
+    let w = 64usize;
+    let h = 48usize;
+    let mut buf = vec![0u32; w * h];
+    let band = render_rounded_border_band(&mut buf, w, h, 0x40BECF, 3, 8, 0);
+    assert!(band >= 10);
+    // Interior center pixel remains fully transparent so windows show through cleanly.
+    assert_eq!(buf[(h / 2) * w + (w / 2)], 0);
+    // Straight top edge (middle X, rows 0..3) is solid focused cyan (#40BECF).
+    for y in 0..3 {
+        assert_eq!(buf[y * w + (w / 2)], 0xFF40BECF);
+    }
+    assert_eq!(buf[3 * w + (w / 2)], 0);
+    // Outer corner (0, 0) is clipped transparent by the 8px rounded radius.
+    assert_eq!(buf[0], 0);
 
-    // Center pixel must be completely transparent.
-    let center = ((h / 2) * w + (w / 2)) * 4;
-    assert_eq!(&bgra[center..center + 4], &[0, 0, 0, 0]);
-
-    // Top-center border pixel (y = 1, x = 50) must be opaque #3B82F6 in BGRA order.
-    let edge = (w + w / 2) * 4;
-    assert_eq!(bgra[edge], 0xF6);
-    assert_eq!(bgra[edge + 1], 0x82);
-    assert_eq!(bgra[edge + 2], 0x3B);
-    assert_eq!(bgra[edge + 3], 255);
+    // Focus switch repaints only the perimeter ring to the unfocused color without touching interior.
+    let _ = render_rounded_border_band(&mut buf, w, h, 0x3E4652, 3, 8, band);
+    assert_eq!(buf[(h / 2) * w + (w / 2)], 0);
+    assert_eq!(buf[w + (w / 2)], 0xFF3E4652);
 
     // Native fullscreen detection (HTML5 video / F11 covers full monitor including taskbar).
     let mon = Rect::new(0.0, 0.0, 3840.0, 2160.0);
@@ -209,8 +214,81 @@ fn legacy_uncapturable_and_uipi_windows_default_to_floating() {
     assert!(should_float_window("SomeLegacyApp", true, false, false));
     assert!(should_float_window("Chrome_WidgetWin_1", true, true, true));
 
-    // Niri ease-out curve starts at 0, moves fast early, and lands cleanly at 1.
+    // Critically-damped spring curve starts gently (`v(0) = 0`), stays monotonic, and lands at 1.
     assert!((niri_ease_out(0.0) - 0.0).abs() < 1e-9);
+    assert!(niri_ease_out(0.05) < 0.06, "First frame should launch gently without teleporting");
     assert!(niri_ease_out(0.5) > 0.8);
     assert!((niri_ease_out(1.0) - 1.0).abs() < 1e-9);
+
+    // DWM thumbnail viewport clipping keeps peeking columns 1:1 without stretching and shifts
+    // rcSource by DWM invisible border insets so thumbnails align pixel-for-pixel on handoff.
+    let vp = Rect::new(0.0, 48.0, 3840.0, 2113.0);
+    let insets = (9, 0, 9, 9);
+    // Left-peeking half-visible window (-962..954) clips left half of source texture at 1:1 pixels.
+    let (dst, src) = compute_clipped_thumbnail_rects(
+        vp,
+        Rect::new(-962.0, 48.0, 1916.0, 2113.0),
+        (1916, 2113),
+        insets,
+    )
+    .expect("left peeking window should be visible");
+    assert_eq!(dst.left, 0);
+    assert_eq!(dst.right, 954);
+    let src = src.expect("source rect should be computed");
+    assert_eq!(src.left, 9 + 962);
+    assert_eq!(src.right, 9 + 1916);
+    assert_eq!(src.right - src.left, dst.right - dst.left);
+    // Shrinking window crops 1:1 without squishing text.
+    let (dst_shrink, src_shrink) = compute_clipped_thumbnail_rects(
+        vp,
+        Rect::new(0.0, 48.0, 1916.0, 1053.0),
+        (1916, 2113),
+        insets,
+    )
+    .expect("shrinking window should be mapped");
+    let src_shrink = src_shrink.expect("source rect should be computed");
+    assert_eq!(dst_shrink.bottom - dst_shrink.top, 1053);
+    assert_eq!(src_shrink.bottom - src_shrink.top, 1053);
+    // Fully visible window maps exact extended frame [bl..bl+sw].
+    let (dst_full, src_full) = compute_clipped_thumbnail_rects(
+        vp,
+        Rect::new(0.0, 48.0, 1916.0, 2113.0),
+        (1916, 2113),
+        insets,
+    )
+    .expect("visible window should be mapped");
+    assert_eq!((dst_full.left, dst_full.right), (0, 1916));
+    let src_full = src_full.expect("source rect should be computed");
+    assert_eq!((src_full.left, src_full.right), (9, 9 + 1916));
+    // Fully off-screen window returns None (hidden).
+    assert!(compute_clipped_thumbnail_rects(
+        vp,
+        Rect::new(-2000.0, 48.0, 1916.0, 2113.0),
+        (1916, 2113),
+        insets,
+    )
+    .is_none());
+
+    // DWM inset validation accepts same-frame symmetric shadow insets and rejects stale async-move frames.
+    assert_eq!(
+        validate_dwm_insets(
+            RECT { left: -9, top: 48, right: 1925, bottom: 2170 },
+            RECT { left: 0, top: 48, right: 1916, bottom: 2161 },
+        ),
+        Some((9, 0, 9, 9))
+    );
+    assert_eq!(
+        validate_dwm_insets(
+            RECT { left: 1275, top: 48, right: 2569, bottom: 830 },
+            RECT { left: 0, top: 48, right: 1276, bottom: 821 },
+        ),
+        None
+    );
+    assert_eq!(
+        validate_dwm_insets(
+            RECT { left: -9, top: 48, right: 1285, bottom: 830 },
+            RECT { left: 4080, top: 48, right: 5356, bottom: 821 },
+        ),
+        None
+    );
 }

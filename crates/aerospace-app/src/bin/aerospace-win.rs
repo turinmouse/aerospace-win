@@ -6,7 +6,7 @@ use aerospace_core::command::{
 use aerospace_core::config::{
     discover_config_path, parse_config, Config, DiscoveredConfig, DEFAULT_CONFIG_TOML,
 };
-use aerospace_core::model::{compare_logical, WindowId};
+use aerospace_core::model::{compare_logical, Layout, WindowId};
 use aerospace_engine::commands::{
     execute_command, execute_shell, trigger_hotkey, CommandOutput, ExecContext, EXIT_FAIL, EXIT_OK,
 };
@@ -15,7 +15,7 @@ use aerospace_engine::tree::{PlatformEffect, WindowPlacement, WindowSnapshot, Wm
 use aerospace_ipc::{
     default_pipe_name, ClientRequest, PipeListener, PipeStream, ServerAnswer,
 };
-use aerospace_win32::border::BorderController;
+use aerospace_win32::border::{restore_window_border_color, BorderController};
 use aerospace_win32::cursor_trail::CursorTrailController;
 use aerospace_win32::events::{start_win_event_thread, WinEvent};
 use aerospace_win32::hotkeys::{start_keyboard_hook_thread, update_hotkey_table, HotkeyEvent};
@@ -32,9 +32,11 @@ use aerospace_win32::tray::{
     TrayWorkspaceEntry,
 };
 use aerospace_win32::windows_api::{
-    close_window, enumerate_windows, focus_window, get_cursor_pos, get_foreground_window,
-    get_visible_window_rect, get_window_title, hide_window, hwnd_from_id, inspect_window,
-    restore_window_transitions, set_cursor_pos, set_window_rect, show_window, OsWindowInfo,
+    batch_park_windows_offscreen, batch_set_window_rects, close_window, dwm_flush,
+    ensure_window_onscreen, enumerate_windows, focus_window, get_cursor_pos,
+    get_foreground_window, get_visible_window_rect, get_window_title, hwnd_from_id,
+    inspect_window, is_window_visible, park_window_offscreen, restore_window_transitions,
+    set_cursor_pos, set_window_rect, show_window, OsWindowInfo,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -217,12 +219,25 @@ fn main() -> ExitCode {
         attach_parent_console();
     }
     enable_per_monitor_dpi_awareness();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    if let Ok(log_path) = std::env::var("AEROSPACE_LOG_FILE") {
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            tracing_subscriber::fmt()
+                .with_env_filter(env_filter)
+                .with_ansi(false)
+                .with_writer(Mutex::new(file))
+                .init();
+        } else {
+            tracing_subscriber::fmt().with_env_filter(env_filter).init();
+        }
+    } else {
+        tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    }
 
     let opts = match parse_cli_opts() {
         Ok(o) => o,
@@ -273,9 +288,11 @@ fn main() -> ExitCode {
     };
 
     if !opts.no_manage_windows {
-        // Recover any windows left hidden by an unclean previous exit.
+        // Recover any windows left hidden or parked off-screen by an unclean previous exit.
         for raw_id in load_and_clear_crashed_hidden_windows() {
-            show_window(WindowId(raw_id));
+            let wid = WindowId(raw_id);
+            show_window(wid);
+            ensure_window_onscreen(wid);
         }
         let default_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -283,6 +300,7 @@ fn main() -> ExitCode {
                 if let Ok(ids) = lock.lock() {
                     for &wid in ids.iter() {
                         show_window(wid);
+                        ensure_window_onscreen(wid);
                     }
                 }
             }
@@ -340,8 +358,9 @@ fn main() -> ExitCode {
 
     let mut subscribers: Vec<Subscriber> = Vec::new();
     let mut hidden_by_wm: HashSet<WindowId> = HashSet::new();
-    let border = if !opts.no_manage_windows {
-        Some(BorderController::start(state.config.focused_border.clone()))
+    let mut parked_niri: HashSet<WindowId> = HashSet::new();
+    let mut border = if !opts.no_manage_windows {
+        Some(BorderController::start())
     } else {
         None
     };
@@ -359,7 +378,8 @@ fn main() -> ExitCode {
         &mut state,
         &mut subscribers,
         &mut hidden_by_wm,
-        &border,
+        &mut parked_niri,
+        &mut border,
         &cursor_trail,
         &scroll_animator,
         opts.no_manage_windows,
@@ -421,6 +441,7 @@ fn main() -> ExitCode {
         match msg {
             DaemonMsg::Shutdown => break,
             DaemonMsg::Hotkey(ev) => {
+                tracing::debug!("hotkey mode={} binding={}", ev.mode, ev.binding_code);
                 state.mouse_position = get_cursor_pos();
                 let _ = trigger_hotkey(&mut state, &ev.mode, &ev.binding_code);
                 update_hotkey_table(&state.config, &state.active_mode, state.enabled);
@@ -428,19 +449,21 @@ fn main() -> ExitCode {
                     &mut state,
                     &mut subscribers,
                     &mut hidden_by_wm,
-                    &border,
+                    &mut parked_niri,
+                    &mut border,
                     &cursor_trail,
                     &scroll_animator,
                     opts.no_manage_windows,
                 );
             }
             DaemonMsg::WinEvent(ev) => {
-                handle_win_event(&mut state, ev, &hidden_by_wm);
+                handle_win_event(&mut state, ev, &hidden_by_wm, &mut parked_niri);
                 flush_effects(
                     &mut state,
                     &mut subscribers,
                     &mut hidden_by_wm,
-                    &border,
+                    &mut parked_niri,
+                    &mut border,
                     &cursor_trail,
                     &scroll_animator,
                     opts.no_manage_windows,
@@ -462,7 +485,8 @@ fn main() -> ExitCode {
                         &mut state,
                         &mut subscribers,
                         &mut hidden_by_wm,
-                        &border,
+                        &mut parked_niri,
+                        &mut border,
                         &cursor_trail,
                         &scroll_animator,
                         opts.no_manage_windows,
@@ -482,7 +506,8 @@ fn main() -> ExitCode {
                         &mut state,
                         &mut subscribers,
                         &mut hidden_by_wm,
-                        &border,
+                        &mut parked_niri,
+                        &mut border,
                         &cursor_trail,
                         &scroll_animator,
                         opts.no_manage_windows,
@@ -495,7 +520,8 @@ fn main() -> ExitCode {
                         &mut state,
                         &mut subscribers,
                         &mut hidden_by_wm,
-                        &border,
+                        &mut parked_niri,
+                        &mut border,
                         &cursor_trail,
                         &scroll_animator,
                         opts.no_manage_windows,
@@ -509,7 +535,8 @@ fn main() -> ExitCode {
                         &mut state,
                         &mut subscribers,
                         &mut hidden_by_wm,
-                        &border,
+                        &mut parked_niri,
+                        &mut border,
                         &cursor_trail,
                         &scroll_animator,
                         opts.no_manage_windows,
@@ -525,7 +552,8 @@ fn main() -> ExitCode {
                             &mut state,
                             &mut subscribers,
                             &mut hidden_by_wm,
-                            &border,
+                            &mut parked_niri,
+                            &mut border,
                             &cursor_trail,
                             &scroll_animator,
                             opts.no_manage_windows,
@@ -547,7 +575,8 @@ fn main() -> ExitCode {
                     &mut state,
                     &mut subscribers,
                     &mut hidden_by_wm,
-                    &border,
+                    &mut parked_niri,
+                    &mut border,
                     &cursor_trail,
                     &scroll_animator,
                     opts.no_manage_windows,
@@ -567,7 +596,8 @@ fn main() -> ExitCode {
                     &mut state,
                     &mut subscribers,
                     &mut hidden_by_wm,
-                    &border,
+                    &mut parked_niri,
+                    &mut border,
                     &cursor_trail,
                     &scroll_animator,
                     opts.no_manage_windows,
@@ -602,9 +632,9 @@ fn main() -> ExitCode {
         }
     }
 
-    // Clean shutdown: restore EVERY hidden window so nothing is ever lost.
+    // Clean shutdown: restore EVERY hidden window and native DWM border so nothing is ever lost.
     stop_ipc.store(true, Ordering::Relaxed);
-    if let Some(ref b) = border {
+    if let Some(ref mut b) = border {
         b.shutdown();
     }
     if let Some(ref ct) = cursor_trail {
@@ -616,9 +646,14 @@ fn main() -> ExitCode {
     if !opts.no_manage_windows {
         for wid in hidden_by_wm {
             show_window(wid);
+            ensure_window_onscreen(wid);
+        }
+        for wid in parked_niri {
+            ensure_window_onscreen(wid);
         }
         for &wid in state.windows.keys() {
             restore_window_transitions(wid);
+            restore_window_border_color(wid);
         }
         persist_hidden_windows(&[]);
     }
@@ -657,7 +692,12 @@ fn setup_watcher(
     }
 }
 
-fn handle_win_event(state: &mut WmState, ev: WinEvent, hidden_by_wm: &HashSet<WindowId>) {
+fn handle_win_event(
+    state: &mut WmState,
+    ev: WinEvent,
+    hidden_by_wm: &HashSet<WindowId>,
+    parked_niri: &mut HashSet<WindowId>,
+) {
     match ev {
         WinEvent::Created(wid) | WinEvent::Shown(wid) => {
             if !state.windows.contains_key(&wid) {
@@ -668,21 +708,31 @@ fn handle_win_event(state: &mut WmState, ev: WinEvent, hidden_by_wm: &HashSet<Wi
             }
         }
         WinEvent::Destroyed(wid) => {
+            parked_niri.remove(&wid);
             if state.remove_window(wid) {
                 apply_layout(state);
             }
         }
         WinEvent::Hidden(wid) => {
-            if !hidden_by_wm.contains(&wid) && state.remove_window(wid) {
-                apply_layout(state);
+            if !hidden_by_wm.contains(&wid) {
+                parked_niri.remove(&wid);
+                if state.remove_window(wid) {
+                    apply_layout(state);
+                }
             }
         }
         WinEvent::ForegroundChanged(wid) => {
+            if get_foreground_window() != Some(wid) {
+                return;
+            }
             if let Some(w) = state.windows.get(&wid) {
-                if !w.is_hidden && state.focus.window_id != Some(wid) {
+                if (!w.is_hidden || parked_niri.contains(&wid)) && state.focus.window_id != Some(wid)
+                {
                     let ws = w.workspace.clone();
-                    state.set_focus(ws, Some(wid));
-                    if state.window_is_in_focus_sensitive_layout(wid) {
+                    let ws_changed = !state.is_workspace_visible(&ws);
+                    tracing::debug!("os foreground changed -> {}", wid.0);
+                    state.sync_os_focus(ws, wid);
+                    if ws_changed || state.window_is_in_focus_sensitive_layout(wid) {
                         apply_layout(state);
                     }
                 }
@@ -690,7 +740,7 @@ fn handle_win_event(state: &mut WmState, ev: WinEvent, hidden_by_wm: &HashSet<Wi
                 state.add_window(os_to_snapshot(info), false);
                 if let Some(w) = state.windows.get(&wid) {
                     let ws = w.workspace.clone();
-                    state.set_focus(ws, Some(wid));
+                    state.sync_os_focus(ws, wid);
                 }
                 apply_layout(state);
             }
@@ -841,103 +891,120 @@ fn reload_config_live(
     }
 }
 
+fn is_window_in_visible_niri_workspace(
+    state: &WmState,
+    wid: WindowId,
+) -> Option<aerospace_core::model::Rect> {
+    let w = state.windows.get(&wid)?;
+    if !matches!(w.placement, WindowPlacement::Tiled(_)) || !state.is_workspace_visible(&w.workspace)
+    {
+        return None;
+    }
+    let ws = state.workspaces.get(&w.workspace)?;
+    let root = state.containers.get(&ws.root_container)?;
+    if root.layout != Layout::Niri {
+        return None;
+    }
+    let rect = w
+        .last_applied_virtual_rect
+        .or_else(|| state.monitor_slot(ws.monitor_id).map(|m| m.info.visible_rect))
+        .unwrap_or_default();
+    Some(rect)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn flush_effects(
     state: &mut WmState,
     subscribers: &mut Vec<Subscriber>,
     hidden_by_wm: &mut HashSet<WindowId>,
-    border: &Option<BorderController>,
+    parked_niri: &mut HashSet<WindowId>,
+    border: &mut Option<BorderController>,
     cursor_trail: &Option<CursorTrailController>,
     scroll_animator: &Option<ScrollAnimator>,
     no_manage_windows: bool,
 ) {
     let effects = state.drain_effects();
-    let mut hidden_changed = false;
+    let mut tracked_changed = false;
     let mut failed_to_tile: Vec<WindowId> = Vec::new();
     let mut deferred_focus: Option<WindowId> = None;
+    let mut pending_rects: Vec<(WindowId, aerospace_core::model::Rect)> = Vec::new();
+    let mut pending_parks: Vec<(WindowId, Option<aerospace_core::model::Rect>)> = Vec::new();
+    let mut unparked_shows: Vec<WindowId> = Vec::new();
+    let mut pending_scroll: Option<(
+        aerospace_core::model::Rect,
+        Vec<ScrollAnimItem>,
+        Vec<WindowId>,
+        u32,
+    )> = None;
+
     for eff in effects {
         match eff {
             PlatformEffect::SetWindowRect { window_id, rect } => {
+                if parked_niri.remove(&window_id) {
+                    tracked_changed = true;
+                }
                 if let Some(ref sa) = scroll_animator {
                     sa.cancel_window(window_id);
                 }
-                if !no_manage_windows
-                    && !set_window_rect(window_id, rect)
-                    && matches!(
-                        state.windows.get(&window_id).map(|w| w.placement),
-                        Some(WindowPlacement::Tiled(_))
-                    )
-                {
-                    failed_to_tile.push(window_id);
-                }
+                pending_rects.push((window_id, rect));
             }
             PlatformEffect::AnimateScroll {
+                viewport,
                 moves,
                 hide_after,
                 duration_ms,
             } => {
                 let mut anim_items = Vec::with_capacity(moves.len());
                 for m in moves {
-                    if m.show_first {
-                        if hidden_by_wm.remove(&m.window_id) {
-                            hidden_changed = true;
-                        }
-                        if !no_manage_windows {
-                            let offscreen_start = aerospace_core::model::Rect::new(
-                                m.from.x,
-                                m.from.y,
-                                m.to.width,
-                                m.to.height,
-                            );
-                            let _ = set_window_rect(m.window_id, offscreen_start);
-                            show_window(m.window_id);
-                        }
+                    let was_parked = parked_niri.remove(&m.window_id);
+                    let was_hidden = hidden_by_wm.remove(&m.window_id);
+                    if was_parked || was_hidden {
+                        tracked_changed = true;
                     }
                     anim_items.push(ScrollAnimItem {
                         window_id: m.window_id,
                         from: m.from,
                         to: m.to,
-                        show_first: false,
+                        show_first: m.show_first && !was_parked && !is_window_visible(m.window_id),
+                        already_parked: was_parked,
                     });
                 }
                 for &wid in &hide_after {
-                    if hidden_by_wm.insert(wid) {
-                        hidden_changed = true;
+                    if parked_niri.insert(wid) {
+                        tracked_changed = true;
                     }
                 }
-                if !no_manage_windows {
-                    if let Some(ref sa) = scroll_animator {
-                        sa.animate(anim_items, hide_after, duration_ms);
-                    } else {
-                        for item in anim_items {
-                            let _ = set_window_rect(item.window_id, item.to);
-                        }
-                        for wid in hide_after {
-                            hide_window(wid);
-                        }
-                    }
-                }
+                pending_scroll = Some((viewport, anim_items, hide_after, duration_ms));
             }
             PlatformEffect::ShowWindow { window_id } => {
+                let was_parked = parked_niri.remove(&window_id);
                 if let Some(ref sa) = scroll_animator {
                     sa.cancel_window(window_id);
                 }
-                if hidden_by_wm.remove(&window_id) {
-                    hidden_changed = true;
+                if hidden_by_wm.remove(&window_id) || was_parked {
+                    tracked_changed = true;
                 }
                 if !no_manage_windows {
-                    show_window(window_id);
+                    if !is_window_visible(window_id) {
+                        show_window(window_id);
+                    }
+                    if was_parked {
+                        unparked_shows.push(window_id);
+                    }
                 }
             }
             PlatformEffect::HideWindow { window_id } => {
                 if let Some(ref sa) = scroll_animator {
                     sa.cancel_window(window_id);
                 }
-                if hidden_by_wm.insert(window_id) {
-                    hidden_changed = true;
+                if hidden_by_wm.remove(&window_id) {
+                    tracked_changed = true;
                 }
-                if !no_manage_windows {
-                    hide_window(window_id);
+                if parked_niri.insert(window_id) {
+                    tracked_changed = true;
                 }
+                let park_rect = is_window_in_visible_niri_workspace(state, window_id);
+                pending_parks.push((window_id, park_rect));
             }
             PlatformEffect::FocusWindow { window_id } => {
                 deferred_focus = Some(window_id);
@@ -990,9 +1057,105 @@ fn flush_effects(
             }
         }
     }
+
+    if !no_manage_windows {
+        for wid in unparked_shows {
+            let has_rect = pending_rects.iter().any(|(w, _)| *w == wid);
+            let in_scroll = pending_scroll
+                .as_ref()
+                .map(|(_, items, _, _)| items.iter().any(|i| i.window_id == wid))
+                .unwrap_or(false);
+            if !has_rect && !in_scroll {
+                if let Some(rect) = state
+                    .windows
+                    .get(&wid)
+                    .and_then(|w| w.last_applied_physical_rect.or(w.floating_rect))
+                {
+                    pending_rects.push((wid, rect));
+                } else {
+                    ensure_window_onscreen(wid);
+                }
+            }
+        }
+        // 1. Move newly visible windows on-screen FIRST (and on top during workspace switches)
+        //    so the incoming workspace completely covers the outgoing one before it parks.
+        let is_workspace_swap = !pending_rects.is_empty() && !pending_parks.is_empty();
+        if !pending_rects.is_empty() {
+            for wid in batch_set_window_rects(&pending_rects, is_workspace_swap) {
+                if matches!(
+                    state.windows.get(&wid).map(|w| w.placement),
+                    Some(WindowPlacement::Tiled(_))
+                ) {
+                    failed_to_tile.push(wid);
+                }
+            }
+        }
+        // 2. Wait 1 VSync on workspace swap so DWM presents incoming windows before parking old.
+        if is_workspace_swap {
+            dwm_flush();
+        }
+        // 3. Park outgoing windows off-screen atomically (keeping GPU surfaces warm, zero flash).
+        if !pending_parks.is_empty() {
+            batch_park_windows_offscreen(&pending_parks);
+        }
+    }
+
     if let Some(wid) = deferred_focus {
         if !no_manage_windows {
             focus_window(wid);
+        }
+    }
+
+    if let Some(ref mut b) = border {
+        let managed: Vec<WindowId> = state.windows.keys().copied().collect();
+        let hidden_or_parked: HashSet<WindowId> = hidden_by_wm
+            .iter()
+            .chain(parked_niri.iter())
+            .copied()
+            .collect();
+        let wm_fullscreen: HashSet<WindowId> = state
+            .windows
+            .values()
+            .filter(|w| w.is_fullscreen)
+            .map(|w| w.id)
+            .collect();
+        b.sync(
+            &managed,
+            &hidden_or_parked,
+            state.focus.window_id,
+            &wm_fullscreen,
+            &state.config.focused_border,
+            state.enabled,
+        );
+    }
+
+    if let Some((viewport, anim_items, hide_after, duration_ms)) = pending_scroll {
+        if !no_manage_windows {
+            if let Some(ref sa) = scroll_animator {
+                tracing::debug!(
+                    "animate_scroll count={} hide={} focus={:?}",
+                    anim_items.len(),
+                    hide_after.len(),
+                    state.focus.window_id.map(|w| w.0)
+                );
+                sa.animate(
+                    viewport,
+                    anim_items,
+                    hide_after,
+                    state.focus.window_id,
+                    duration_ms,
+                );
+            } else {
+                for item in anim_items {
+                    if item.show_first {
+                        show_window(item.window_id);
+                    }
+                    let _ = set_window_rect(item.window_id, item.to);
+                }
+                for wid in hide_after {
+                    park_window_offscreen(wid, viewport);
+                }
+            }
         }
     }
     if !failed_to_tile.is_empty() && !no_manage_windows {
@@ -1019,25 +1182,18 @@ fn flush_effects(
             }
         }
     }
-    if hidden_changed && !no_manage_windows {
-        let ids: Vec<WindowId> = hidden_by_wm.iter().copied().collect();
+    if tracked_changed && !no_manage_windows {
+        let ids: Vec<WindowId> = hidden_by_wm
+            .iter()
+            .chain(parked_niri.iter())
+            .copied()
+            .collect();
         let raw_ids: Vec<u64> = ids.iter().map(|w| w.0).collect();
         persist_hidden_windows(&raw_ids);
         let lock = PANIC_HIDDEN_WINDOWS.get_or_init(|| Mutex::new(Vec::new()));
         if let Ok(mut guard) = lock.lock() {
             *guard = ids;
         }
-    }
-    if let Some(ref b) = border {
-        let target_wid = state.focus.window_id.and_then(|wid| {
-            let w = state.windows.get(&wid)?;
-            if w.is_hidden || (w.is_fullscreen && !state.config.focused_border.show_in_fullscreen) {
-                None
-            } else {
-                Some(wid)
-            }
-        });
-        b.update(target_wid, &state.config.focused_border, state.enabled);
     }
     if !no_manage_windows {
         update_tray_snapshot(build_tray_snapshot(state));

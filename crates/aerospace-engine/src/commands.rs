@@ -495,33 +495,7 @@ pub fn execute_command(state: &mut WmState, cmd: &CmdArgs, ctx: &ExecContext) ->
         }
         CmdArgs::FlattenWorkspaceTree { workspace } => {
             let ws_name = resolve_target_workspace(state, workspace.as_ref().map(|w| w.as_str()), ctx);
-            let Some(ws) = state.workspaces.get(&ws_name).cloned() else {
-                return CommandOutput::ok();
-            };
-            let leaves = state.workspace_tiled_windows_dfs(&ws_name);
-            let root_id = ws.root_container;
-            // Remove all nested containers.
-            let nested: Vec<ContainerId> = state
-                .containers
-                .keys()
-                .copied()
-                .filter(|&cid| cid != root_id && is_descendant_of(state, cid, root_id))
-                .collect();
-            for cid in nested {
-                state.containers.shift_remove(&cid);
-            }
-            if let Some(root) = state.containers.get_mut(&root_id) {
-                root.children.clear();
-                root.weights.clear();
-                for wid in &leaves {
-                    root.insert_child(TilingChild::Window(*wid), None, Some(1.0));
-                }
-            }
-            for wid in leaves {
-                if let Some(w) = state.windows.get_mut(&wid) {
-                    w.placement = WindowPlacement::Tiled(root_id);
-                }
-            }
+            flatten_workspace_into_root(state, &ws_name);
             CommandOutput::ok()
         }
         CmdArgs::Layout {
@@ -1520,7 +1494,44 @@ fn exec_move(
             if target_idx >= 0 && (target_idx as usize) < parent.children.len() {
                 let neighbor = parent.children[target_idx as usize];
                 match neighbor {
-                    TilingChild::Window(_) => {
+                    TilingChild::Window(nb_wid) => {
+                        if parent.layout == Layout::Niri {
+                            // Niri consume-window-into-column: stack `wid` with its neighbor in a
+                            // cross-axis container inside the neighbor's column slot.
+                            let col_frac = parent.niri_fractions.get(&neighbor).copied();
+                            let col_cid = state.alloc_container(
+                                ContainerParent::Container(parent_cid),
+                                Layout::Tiles,
+                                parent.orientation.opposite(),
+                            );
+                            let col = state.containers.get_mut(&col_cid).unwrap();
+                            col.insert_child(TilingChild::Window(nb_wid), None, Some(1.0));
+                            col.insert_child(TilingChild::Window(wid), None, Some(1.0));
+                            col.mru_child = Some(TilingChild::Window(wid));
+
+                            state.windows.get_mut(&nb_wid).unwrap().placement =
+                                WindowPlacement::Tiled(col_cid);
+                            state.windows.get_mut(&wid).unwrap().placement =
+                                WindowPlacement::Tiled(col_cid);
+
+                            let p_mut = state.containers.get_mut(&parent_cid).unwrap();
+                            p_mut.remove_child(TilingChild::Window(wid));
+                            let nb_pos = p_mut
+                                .child_index(TilingChild::Window(nb_wid))
+                                .unwrap_or(0);
+                            p_mut.remove_child(TilingChild::Window(nb_wid));
+                            p_mut.insert_child(
+                                TilingChild::Container(col_cid),
+                                Some(nb_pos),
+                                Some(1.0),
+                            );
+                            if let Some(frac) = col_frac {
+                                p_mut
+                                    .niri_fractions
+                                    .insert(TilingChild::Container(col_cid), frac);
+                            }
+                            return CommandOutput::ok();
+                        }
                         let c_mut = state.containers.get_mut(&parent_cid).unwrap();
                         c_mut.children.swap(idx, target_idx as usize);
                         return CommandOutput::ok();
@@ -1591,6 +1602,10 @@ fn exec_move(
         MoveBoundariesAction::CreateImplicitContainer => {
             let ws_name = state.windows[&wid].workspace.clone();
             let old_root_id = state.workspaces[&ws_name].root_container;
+            // Never wrap a Niri strip root into a cross-axis Tiles root.
+            if state.containers[&old_root_id].layout == Layout::Niri {
+                return CommandOutput::ok();
+            }
             // Only wrap if workspace has more than 1 window or root has different orientation.
             if state.workspace_tiled_windows_dfs(&ws_name).len() <= 1 {
                 return CommandOutput::ok();
@@ -1994,6 +2009,41 @@ fn balance_container(state: &mut WmState, cid: ContainerId) {
     }
 }
 
+fn flatten_workspace_into_root(state: &mut WmState, ws_name: &str) {
+    let Some(ws) = state.workspaces.get(ws_name).cloned() else {
+        return;
+    };
+    let leaves = state.workspace_tiled_windows_dfs(ws_name);
+    let root_id = ws.root_container;
+    let nested: Vec<ContainerId> = state
+        .containers
+        .keys()
+        .copied()
+        .filter(|&cid| cid != root_id && is_descendant_of(state, cid, root_id))
+        .collect();
+    for cid in nested {
+        state.containers.shift_remove(&cid);
+    }
+    let focused_wid = state.focus.window_id;
+    if let Some(root) = state.containers.get_mut(&root_id) {
+        root.children.clear();
+        root.weights.clear();
+        for wid in &leaves {
+            root.insert_child(TilingChild::Window(*wid), None, Some(1.0));
+        }
+        if let Some(fw) = focused_wid {
+            if leaves.contains(&fw) {
+                root.mru_child = Some(TilingChild::Window(fw));
+            }
+        }
+    }
+    for wid in leaves {
+        if let Some(w) = state.windows.get_mut(&wid) {
+            w.placement = WindowPlacement::Tiled(root_id);
+        }
+    }
+}
+
 fn is_descendant_of(state: &WmState, mut cid: ContainerId, ancestor: ContainerId) -> bool {
     while let Some(c) = state.containers.get(&cid) {
         match c.parent {
@@ -2032,6 +2082,37 @@ fn exec_layout(
         Ok(id) => id,
         Err(e) => return e,
     };
+
+    let ws_name = state.windows[&wid].workspace.clone();
+    let root_cid = state.workspaces[&ws_name].root_container;
+    let is_tiling_or_floating_only = layouts
+        .iter()
+        .all(|l| matches!(l, LayoutArg::Tiling | LayoutArg::Floating));
+    let targets_niri = layouts
+        .iter()
+        .any(|l| matches!(l, LayoutArg::Niri | LayoutArg::HNiri | LayoutArg::VNiri));
+    let root_is_niri = state
+        .containers
+        .get(&root_cid)
+        .is_some_and(|c| c.layout == Layout::Niri);
+
+    // Niri is a workspace-root scrolling mode: entering Niri or switching out of a Niri
+    // workspace (e.g. `layout tiles ...` or `layout accordion ...`) always operates on the
+    // workspace root container so stacked sub-columns never trap the user inside Niri.
+    if !is_tiling_or_floating_only && (targets_niri || root_is_niri) {
+        let out = apply_layout_to_container(state, root_cid, layouts, fail_if_noop);
+        let now_left_niri = root_is_niri
+            && state
+                .containers
+                .get(&root_cid)
+                .is_some_and(|c| c.layout != Layout::Niri);
+        if now_left_niri {
+            // Unwrap Niri vertical column stacks so every window in the workspace cleanly adopts
+            // the target tiles/accordion layout without leftover nested sub-containers.
+            flatten_workspace_into_root(state, &ws_name);
+        }
+        return out;
+    }
 
     let target = layouts.iter().copied().find(|&arg| !window_matches_layout(state, wid, arg));
     let Some(chosen) = target else {
@@ -2179,10 +2260,11 @@ fn apply_layout_to_container(
         }
         LayoutArg::Tiling | LayoutArg::Floating => {}
     }
-    if c.layout == Layout::Niri && old_layout != Layout::Niri {
-        c.niri_scroll_initialized = false;
-    }
     let new_ori = c.orientation;
+    if c.layout == Layout::Niri && (old_layout != Layout::Niri || new_ori != old_ori) {
+        c.niri_scroll_initialized = false;
+        c.scroll_offset = 0.0;
+    }
     if state.config.enable_normalization_opposite_orientation_for_nested_containers
         && new_ori != old_ori
     {

@@ -1,30 +1,33 @@
 use aerospace_core::model::{Point, Rect, WindowId};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
-    DWMWA_TRANSITIONS_FORCEDISABLED,
+    DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
     QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FlashWindowEx, GetAncestor,
-    GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
+    AllowSetForegroundWindow, BeginDeferWindowPos, BringWindowToTop, DeferWindowPos,
+    EndDeferWindowPos, EnumWindows, FlashWindowEx, GetAncestor, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed, PostMessageW, SetCursorPos, SetForegroundWindow, SetWindowPos,
-    ShowWindow, ASFW_ANY, FLASHWINFO, FLASHW_STOP, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE,
-    WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
+    ShowWindow, ShowWindowAsync, ASFW_ANY, FLASHWINFO, FLASHW_STOP, GA_ROOT, GWL_EXSTYLE,
+    GWL_STYLE, GW_OWNER, HWND_TOP, SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, WM_CLOSE,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
 };
 
 #[derive(Debug, Clone)]
@@ -55,6 +58,7 @@ const IGNORED_CLASSES: &[&str] = &[
     "AeroSpaceWinTrayWindow",
     "AeroSpaceWinBorderWindow",
     "AeroSpaceWinCursorTrailWindow",
+    "AeroSpaceWinScrollOverlay",
 ];
 
 /// Legacy Win32 / MMC classes whose custom frames or child layouts do not tile reliably.
@@ -353,52 +357,301 @@ unsafe fn is_uipi_blocked_process(pid: u32) -> bool {
     blocked
 }
 
+type DwmInsets = (i32, i32, i32, i32);
+type InsetsCache = HashMap<(isize, u32), DwmInsets>;
+
+static DWM_INSETS_CACHE: OnceLock<Mutex<InsetsCache>> = OnceLock::new();
+
+fn insets_cache() -> &'static Mutex<InsetsCache> {
+    DWM_INSETS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Validates that `raw` (`GetWindowRect`) and `ext` (`DWMWA_EXTENDED_FRAME_BOUNDS`) belong to the
+/// same compositor frame. When a window was just moved asynchronously, `raw` updates immediately
+/// while `ext` lags by 1 to 2 DWM frames, yielding negative, out-of-range, or asymmetric deltas.
+pub fn validate_dwm_insets(raw: RECT, ext: RECT) -> Option<(i32, i32, i32, i32)> {
+    let left = ext.left - raw.left;
+    let top = ext.top - raw.top;
+    let right = raw.right - ext.right;
+    let bottom = raw.bottom - ext.bottom;
+    let in_range = |v: i32| (0..=32).contains(&v);
+    if !in_range(left) || !in_range(top) || !in_range(right) || !in_range(bottom) {
+        return None;
+    }
+    if (left - right).abs() > 2 {
+        return None;
+    }
+    Some((left, top, right, bottom))
+}
+
 /// Computes invisible DWM shadow border margins `(left, top, right, bottom)` so `SetWindowPos`
-/// places the visible frame flush against the exact AeroSpace layout rect.
+/// places the visible frame flush against the exact AeroSpace layout rect. Uses a per-`(HWND, DPI)`
+/// cache whenever `DWMWA_EXTENDED_FRAME_BOUNDS` lags behind a recent async move.
 pub(crate) unsafe fn dwm_border_insets_for_hwnd(hwnd: HWND) -> (i32, i32, i32, i32) {
     dwm_border_insets(hwnd)
 }
 
 unsafe fn dwm_border_insets(hwnd: HWND) -> (i32, i32, i32, i32) {
+    let dpi = GetDpiForWindow(hwnd);
+    let key = (hwnd.0 as isize, dpi);
     let mut raw = RECT::default();
     let mut ext = RECT::default();
-    if GetWindowRect(hwnd, &mut raw).is_err() {
-        return (0, 0, 0, 0);
-    }
-    if DwmGetWindowAttribute(
-        hwnd,
-        DWMWA_EXTENDED_FRAME_BOUNDS,
-        &mut ext as *mut RECT as *mut c_void,
-        size_of::<RECT>() as u32,
-    )
-    .is_err()
+    if GetWindowRect(hwnd, &mut raw).is_ok()
+        && DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut ext as *mut RECT as *mut c_void,
+            size_of::<RECT>() as u32,
+        )
+        .is_ok()
     {
-        return (0, 0, 0, 0);
+        if let Some(insets) = validate_dwm_insets(raw, ext) {
+            if let Ok(mut cache) = insets_cache().lock() {
+                if cache.len() > 256 {
+                    cache.clear();
+                }
+                cache.insert(key, insets);
+            }
+            return insets;
+        }
     }
-    let left = (ext.left - raw.left).clamp(0, 32);
-    let top = (ext.top - raw.top).clamp(0, 32);
-    let right = (raw.right - ext.right).clamp(0, 32);
-    let bottom = (raw.bottom - ext.bottom).clamp(0, 32);
-    (left, top, right, bottom)
+    if let Ok(cache) = insets_cache().lock() {
+        if let Some(&cached) = cache.get(&key) {
+            return cached;
+        }
+    }
+    (0, 0, 0, 0)
 }
 
-/// Applies layout rect to a window. Returns `false` if bounds cannot be captured or `SetWindowPos`
-/// is rejected by Windows (for example UIPI or legacy unmanageable windows), signaling the daemon
-/// to demote the window to floating mode instead of leaving a broken tile slot.
+/// Returns an X coordinate strictly past the rightmost edge of the entire virtual desktop
+/// so parked Niri columns never bleed onto secondary monitors while keeping their DWM surfaces warm.
+pub fn offscreen_park_x() -> i32 {
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1920);
+        vx + vw + 240
+    }
+}
+
+/// Moves a window off-screen past the virtual desktop without hiding it (`SW_HIDE`), preserving
+/// its DWM compositor surface so scrolling back to it is instant. Pre-applies `target_rect`'s size
+/// asynchronously when provided so the warm surface already matches its Niri column dimensions.
+pub fn park_window_offscreen(window_id: WindowId, target_rect: Rect) {
+    let hwnd = hwnd_from_id(window_id);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        if IsZoomed(hwnd).as_bool() {
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+        }
+        let (bl, bt, br, bb) = dwm_border_insets(hwnd);
+        let x = offscreen_park_x() - bl;
+        let y = target_rect.y.round() as i32 - bt;
+        let w = (target_rect.width.round() as i32 + bl + br).max(1);
+        let h = (target_rect.height.round() as i32 + bt + bb).max(1);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND(std::ptr::null_mut()),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        );
+    }
+}
+
+/// If a window is currently parked past the virtual desktop (e.g. after a crash or shutdown from
+/// Niri mode), restores it back onto the primary display without resizing it.
+pub fn ensure_window_onscreen(window_id: WindowId) {
+    let hwnd = hwnd_from_id(window_id);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let mut raw = RECT::default();
+        if GetWindowRect(hwnd, &mut raw).is_ok() && raw.left >= offscreen_park_x() - 300 {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND(std::ptr::null_mut()),
+                80,
+                80,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            );
+        }
+    }
+}
+
+pub fn dwm_flush() {
+    unsafe {
+        let _ = DwmFlush();
+    }
+}
+
+pub fn is_window_visible(window_id: WindowId) -> bool {
+    let hwnd = hwnd_from_id(window_id);
+    unsafe { IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() }
+}
+
+/// Applies layout rects to multiple windows in a single atomic `DeferWindowPos` batch.
+/// When `bring_to_top` is true (e.g. workspace switch), places each window at `HWND_TOP` in
+/// slice order so the newly visible workspace covers the previous workspace before it parks.
+/// Returns any `WindowId` rejected by Windows (such as UIPI elevated windows).
+pub fn batch_set_window_rects(items: &[(WindowId, Rect)], bring_to_top: bool) -> Vec<WindowId> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    if items.len() == 1 && !bring_to_top {
+        let (wid, rect) = items[0];
+        return if set_window_rect(wid, rect) {
+            Vec::new()
+        } else {
+            vec![wid]
+        };
+    }
+
+    unsafe {
+        let mut prepared: Vec<(WindowId, HWND, i32, i32, i32, i32)> =
+            Vec::with_capacity(items.len());
+        for &(wid, rect) in items {
+            let hwnd = hwnd_from_id(wid);
+            if !IsWindow(hwnd).as_bool() {
+                continue;
+            }
+            if IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            }
+            let (bl, bt, br, bb) = dwm_border_insets(hwnd);
+            let x = rect.x.round() as i32 - bl;
+            let y = rect.y.round() as i32 - bt;
+            let w = (rect.width.round() as i32 + bl + br).max(1);
+            let h = (rect.height.round() as i32 + bt + bb).max(1);
+            prepared.push((wid, hwnd, x, y, w, h));
+        }
+
+        if prepared.is_empty() {
+            return Vec::new();
+        }
+
+        let insert_after = if bring_to_top {
+            HWND_TOP
+        } else {
+            HWND(std::ptr::null_mut())
+        };
+        let flags = if bring_to_top {
+            SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+        } else {
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+        };
+
+        if let Ok(mut hdwp) = BeginDeferWindowPos(prepared.len() as i32) {
+            let mut ok = true;
+            for &(_, hwnd, x, y, w, h) in &prepared {
+                match DeferWindowPos(hdwp, hwnd, insert_after, x, y, w, h, flags) {
+                    Ok(next) => hdwp = next,
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && EndDeferWindowPos(hdwp).is_ok() {
+                return Vec::new();
+            }
+        }
+
+        let mut failed = Vec::new();
+        for &(wid, hwnd, x, y, w, h) in &prepared {
+            if SetWindowPos(hwnd, insert_after, x, y, w, h, flags).is_err() {
+                failed.push(wid);
+            }
+        }
+        failed
+    }
+}
+
+/// Parks multiple windows off-screen past the virtual desktop in one atomic `DeferWindowPos` batch
+/// without calling `SW_HIDE`, keeping Chromium/Electron DWM surfaces warm for zero-flash switches.
+pub fn batch_park_windows_offscreen(items: &[(WindowId, Option<Rect>)]) {
+    if items.is_empty() {
+        return;
+    }
+    let park_x = offscreen_park_x();
+    unsafe {
+        let mut prepared: Vec<(HWND, i32, i32, i32, i32, bool)> = Vec::with_capacity(items.len());
+        for &(wid, target_rect) in items {
+            let hwnd = hwnd_from_id(wid);
+            if !IsWindow(hwnd).as_bool() {
+                continue;
+            }
+            if IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
+            }
+            let (bl, bt, br, bb) = dwm_border_insets(hwnd);
+            let x = park_x - bl;
+            if let Some(r) = target_rect {
+                let y = r.y.round() as i32 - bt;
+                let w = (r.width.round() as i32 + bl + br).max(1);
+                let h = (r.height.round() as i32 + bt + bb).max(1);
+                prepared.push((hwnd, x, y, w, h, true));
+            } else {
+                let mut raw = RECT::default();
+                let y = if GetWindowRect(hwnd, &mut raw).is_ok() {
+                    raw.top
+                } else {
+                    48
+                };
+                prepared.push((hwnd, x, y, 0, 0, false));
+            }
+        }
+        if prepared.is_empty() {
+            return;
+        }
+        if let Ok(mut hdwp) = BeginDeferWindowPos(prepared.len() as i32) {
+            let mut ok = true;
+            for &(hwnd, x, y, w, h, has_size) in &prepared {
+                let flags = if has_size {
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+                } else {
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+                };
+                match DeferWindowPos(hdwp, hwnd, HWND(std::ptr::null_mut()), x, y, w, h, flags) {
+                    Ok(next) => hdwp = next,
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && EndDeferWindowPos(hdwp).is_ok() {
+                return;
+            }
+        }
+        for &(hwnd, x, y, w, h, has_size) in &prepared {
+            let flags = if has_size {
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+            } else {
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+            };
+            let _ = SetWindowPos(hwnd, HWND(std::ptr::null_mut()), x, y, w, h, flags);
+        }
+    }
+}
+
+/// Applies layout rect to a window asynchronously. Returns `false` if `SetWindowPos` is rejected
+/// by Windows (for example UIPI elevated windows), signaling the daemon to demote the window to
+/// floating mode instead of leaving a broken tile slot.
 pub fn set_window_rect(window_id: WindowId, rect: Rect) -> bool {
     let hwnd = hwnd_from_id(window_id);
     unsafe {
         if !IsWindow(hwnd).as_bool() {
             return true;
         }
-        if !are_bounds_capturable(
-            get_raw_window_rect(hwnd),
-            try_get_dwm_extended_frame_bounds(hwnd),
-        ) {
-            return false;
-        }
         if IsZoomed(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         }
         let (bl, bt, br, bb) = dwm_border_insets(hwnd);
         let x = rect.x.round() as i32 - bl;
@@ -448,7 +701,7 @@ pub fn show_window(window_id: WindowId) {
     unsafe {
         if IsWindow(hwnd).as_bool() {
             set_dwm_transitions_disabled(hwnd, true);
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
             stop_window_flash(hwnd);
         }
     }
@@ -460,7 +713,7 @@ pub fn hide_window(window_id: WindowId) {
         if IsWindow(hwnd).as_bool() {
             set_dwm_transitions_disabled(hwnd, true);
             stop_window_flash(hwnd);
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            let _ = ShowWindowAsync(hwnd, SW_HIDE);
         }
     }
 }

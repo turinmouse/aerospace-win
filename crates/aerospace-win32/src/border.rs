@@ -1,205 +1,262 @@
-use crate::windows_api::{hwnd_from_id, try_get_dwm_extended_frame_bounds};
+use crate::windows_api::{hwnd_from_id, offscreen_park_x, try_get_dwm_extended_frame_bounds};
 use aerospace_core::config::FocusedBorderConfig;
 use aerospace_core::model::{Rect, WindowId};
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
+    DWMWA_COLOR_DEFAULT, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_WINDOW_CORNER_PREFERENCE,
+};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW,
-    MonitorFromWindow, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MonitorFromWindow, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO,
+    BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindow,
-    GetWindowLongW, IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
-    GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MSG,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_APP, WM_DESTROY,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
+    GetWindowLongW, IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW, RegisterClassW,
+    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, GWL_EXSTYLE,
+    GWL_STYLE, GW_HWNDPREV, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MSG,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_THICKFRAME,
 };
 
-const WM_BORDER_SYNC: u32 = WM_APP + 10;
-const WM_BORDER_SHUTDOWN: u32 = WM_APP + 11;
-const TIMER_ID_POLL: usize = 1;
-const POLL_INTERVAL_MS: u32 = 40;
+const WM_SYNC_BORDERS: u32 = WM_APP + 101;
+const WM_SHUTDOWN_BORDERS: u32 = WM_APP + 102;
+const POLL_TIMER_ID: usize = 1;
+const POLL_INTERVAL_MS: u32 = 60;
+const DWMWCP_DONOTROUND: u32 = 1;
 
-#[derive(Debug, Clone, PartialEq)]
-struct BorderTarget {
-    window_id: Option<WindowId>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnimBorderMode {
+    Idle,
+    /// Preparing borders (painting updated focused/unfocused colors & creating off-screen borders
+    /// for incoming columns) right before `ScrollAnimator` shows its topmost overlay.
+    Preparing,
+    /// Actively sliding: keep `anim_moving` borders visible but parked off-screen so their DWM
+    /// thumbnails composite cleanly at 120Hz without leaking through viewport gaps; hide others.
+    ParkedForAnim,
+}
+
+#[derive(Clone)]
+struct BorderSnapshot {
+    managed: Vec<WindowId>,
+    hidden_or_parked: HashSet<WindowId>,
+    focused: Option<WindowId>,
+    wm_fullscreen: HashSet<WindowId>,
     config: FocusedBorderConfig,
     wm_enabled: bool,
+    anim_mode: AnimBorderMode,
+    anim_moving: HashSet<WindowId>,
+    anim_border_hwnds: HashMap<WindowId, (isize, i32, i32)>,
+    shutdown: bool,
+    requested_gen: u64,
+    applied_gen: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
-struct RenderedState {
-    target_hwnd: isize,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    color: u32,
-    width: u32,
-    radius: u32,
-    visible: bool,
+impl Default for BorderSnapshot {
+    fn default() -> Self {
+        Self {
+            managed: Vec::new(),
+            hidden_or_parked: HashSet::new(),
+            focused: None,
+            wm_fullscreen: HashSet::new(),
+            config: FocusedBorderConfig::default(),
+            wm_enabled: true,
+            anim_mode: AnimBorderMode::Idle,
+            anim_moving: HashSet::new(),
+            anim_border_hwnds: HashMap::new(),
+            shutdown: false,
+            requested_gen: 0,
+            applied_gen: 0,
+        }
+    }
 }
 
-struct BorderThreadState {
-    desired: Arc<Mutex<BorderTarget>>,
-    rendered: RenderedState,
-    was_topmost: bool,
+struct BorderShared {
+    state: Mutex<BorderSnapshot>,
+    cv: Condvar,
+    wake_hwnd: AtomicIsize,
+}
+
+impl BorderShared {
+    fn post_wake(&self, msg: u32) {
+        let raw = self.wake_hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(HWND(raw as *mut c_void), msg, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn wait_for_gen(&self, target_gen: u64, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        if let Ok(mut g) = self.state.lock() {
+            while g.applied_gen < target_gen && !g.shutdown {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                match self.cv.wait_timeout(g, rem) {
+                    Ok((guard, res)) => {
+                        g = guard;
+                        if res.timed_out() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct BorderSyncHandle {
-    overlay_hwnd: Arc<Mutex<isize>>,
+    shared: Arc<BorderShared>,
 }
 
 impl BorderSyncHandle {
-    pub fn sync_now(&self) {
-        if let Ok(raw) = self.overlay_hwnd.lock() {
-            if *raw != 0 {
-                unsafe {
-                    let _ = PostMessageW(
-                        HWND(*raw as *mut c_void),
-                        WM_BORDER_SYNC,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
+    /// Ensures borders for `moving_ids` exist and are painted with the latest focus colors before
+    /// `ScrollAnimator` reveals its overlay, returning `(border_hwnd, w, h)` for thumbnail capture.
+    pub fn prepare_animation_and_get_hwnds(
+        &self,
+        moving_ids: &[WindowId],
+        timeout: Duration,
+    ) -> HashMap<WindowId, (isize, i32, i32)> {
+        let target_gen = {
+            let Ok(mut g) = self.shared.state.lock() else {
+                return HashMap::new();
+            };
+            if g.anim_mode == AnimBorderMode::Idle {
+                g.anim_mode = AnimBorderMode::Preparing;
             }
+            g.anim_moving.clear();
+            g.anim_moving.extend(moving_ids.iter().copied());
+            g.requested_gen += 1;
+            g.requested_gen
+        };
+        self.shared.post_wake(WM_SYNC_BORDERS);
+        self.shared.wait_for_gen(target_gen, timeout);
+        self.shared
+            .state
+            .lock()
+            .map(|g| g.anim_border_hwnds.clone())
+            .unwrap_or_default()
+    }
+
+    /// Parks active borders off-screen (still `WS_VISIBLE`) right after `ScrollAnimator` covers
+    /// the viewport so borders stay live in DWM thumbnails without leaking behind viewport gaps.
+    pub fn park_borders_for_animation(&self) {
+        if let Ok(mut g) = self.shared.state.lock() {
+            if g.anim_mode == AnimBorderMode::ParkedForAnim {
+                return;
+            }
+            g.anim_mode = AnimBorderMode::ParkedForAnim;
+            g.requested_gen += 1;
         }
+        self.shared.post_wake(WM_SYNC_BORDERS);
+    }
+
+    pub fn set_animating_off(&self) {
+        if let Ok(mut g) = self.shared.state.lock() {
+            if g.anim_mode == AnimBorderMode::Idle {
+                return;
+            }
+            g.anim_mode = AnimBorderMode::Idle;
+            g.anim_moving.clear();
+            g.requested_gen += 1;
+        }
+        self.shared.post_wake(WM_SYNC_BORDERS);
+    }
+
+    pub fn finish_animation_and_wait(&self, timeout: Duration) {
+        let target_gen = {
+            let Ok(mut g) = self.shared.state.lock() else {
+                return;
+            };
+            g.anim_mode = AnimBorderMode::Idle;
+            g.anim_moving.clear();
+            g.requested_gen += 1;
+            g.requested_gen
+        };
+        self.shared.post_wake(WM_SYNC_BORDERS);
+        self.shared.wait_for_gen(target_gen, timeout);
     }
 }
 
 pub struct BorderController {
-    desired: Arc<Mutex<BorderTarget>>,
-    overlay_hwnd: Arc<Mutex<isize>>,
+    shared: Arc<BorderShared>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl BorderController {
+    pub fn start() -> Self {
+        let shared = Arc::new(BorderShared {
+            state: Mutex::new(BorderSnapshot::default()),
+            cv: Condvar::new(),
+            wake_hwnd: AtomicIsize::new(0),
+        });
+        let thread_shared = Arc::clone(&shared);
+        let handle = thread::Builder::new()
+            .name("aerospace-border".into())
+            .spawn(move || border_thread_main(thread_shared))
+            .ok();
+        Self {
+            shared,
+            thread: handle,
+        }
+    }
+
     pub fn sync_handle(&self) -> BorderSyncHandle {
         BorderSyncHandle {
-            overlay_hwnd: Arc::clone(&self.overlay_hwnd),
+            shared: Arc::clone(&self.shared),
         }
     }
 
-    pub fn start(initial_config: FocusedBorderConfig) -> Self {
-        let desired = Arc::new(Mutex::new(BorderTarget {
-            window_id: None,
-            config: initial_config,
-            wm_enabled: true,
-        }));
-        let overlay_hwnd = Arc::new(Mutex::new(0isize));
-
-        let desired_bg = Arc::clone(&desired);
-        let hwnd_bg = Arc::clone(&overlay_hwnd);
-
-        thread::spawn(move || unsafe {
-            let hinstance = GetModuleHandleW(None).unwrap_or_default();
-            let class_name = w!("AeroSpaceWinBorderWindow");
-
-            let wc = WNDCLASSW {
-                lpfnWndProc: Some(border_wnd_proc),
-                hInstance: hinstance.into(),
-                lpszClassName: class_name,
-                ..Default::default()
-            };
-            RegisterClassW(&wc);
-
-            let state = Box::new(BorderThreadState {
-                desired: desired_bg,
-                rendered: RenderedState::default(),
-                was_topmost: false,
-            });
-            let state_ptr = Box::into_raw(state);
-
-            let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                class_name,
-                w!("AeroSpaceFocusedBorder"),
-                WS_POPUP,
-                0,
-                0,
-                1,
-                1,
-                None,
-                None,
-                hinstance,
-                Some(state_ptr as *const c_void),
-            );
-
-            let Ok(hwnd) = hwnd else {
-                let _ = Box::from_raw(state_ptr);
-                tracing::error!("Failed to create focused border overlay window");
-                return;
-            };
-
-            if let Ok(mut guard) = hwnd_bg.lock() {
-                *guard = hwnd.0 as isize;
-            }
-
-            let _ = SetTimer(hwnd, TIMER_ID_POLL, POLL_INTERVAL_MS, None);
-
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-
-            let _ = KillTimer(hwnd, TIMER_ID_POLL);
-            let _ = DestroyWindow(hwnd);
-            let _ = Box::from_raw(state_ptr);
-        });
-
-        Self {
-            desired,
-            overlay_hwnd,
-        }
-    }
-
-    pub fn update(
-        &self,
-        window_id: Option<WindowId>,
+    pub fn sync(
+        &mut self,
+        managed_windows: &[WindowId],
+        hidden_or_parked: &HashSet<WindowId>,
+        focused: Option<WindowId>,
+        wm_fullscreen: &HashSet<WindowId>,
         config: &FocusedBorderConfig,
         wm_enabled: bool,
     ) {
-        if let Ok(mut guard) = self.desired.lock() {
-            guard.window_id = window_id;
-            guard.config = config.clone();
-            guard.wm_enabled = wm_enabled;
+        if let Ok(mut g) = self.shared.state.lock() {
+            g.managed.clear();
+            g.managed.extend_from_slice(managed_windows);
+            g.hidden_or_parked.clone_from(hidden_or_parked);
+            g.focused = focused;
+            g.wm_fullscreen.clone_from(wm_fullscreen);
+            g.config = config.clone();
+            g.wm_enabled = wm_enabled;
+            g.requested_gen += 1;
         }
-        if let Ok(raw) = self.overlay_hwnd.lock() {
-            if *raw != 0 {
-                unsafe {
-                    let _ = PostMessageW(
-                        HWND(*raw as *mut c_void),
-                        WM_BORDER_SYNC,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            }
-        }
+        self.shared.post_wake(WM_SYNC_BORDERS);
     }
 
-    pub fn shutdown(&self) {
-        if let Ok(raw) = self.overlay_hwnd.lock() {
-            if *raw != 0 {
-                unsafe {
-                    let _ = PostMessageW(
-                        HWND(*raw as *mut c_void),
-                        WM_BORDER_SHUTDOWN,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            }
+    pub fn shutdown(&mut self) {
+        if let Ok(mut g) = self.shared.state.lock() {
+            g.shutdown = true;
+            self.shared.cv.notify_all();
+        }
+        self.shared.post_wake(WM_SHUTDOWN_BORDERS);
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
         }
     }
 }
@@ -210,338 +267,654 @@ impl Drop for BorderController {
     }
 }
 
+pub fn restore_window_border_color(window_id: WindowId) {
+    let hwnd = hwnd_from_id(window_id);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let default_color = DWMWA_COLOR_DEFAULT;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &default_color as *const u32 as *const c_void,
+            size_of::<u32>() as u32,
+        );
+    }
+}
+
+struct BorderSurface {
+    hdc: HDC,
+    hbmp: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits: *mut u32,
+    width: i32,
+    height: i32,
+    painted_band: usize,
+}
+
+impl BorderSurface {
+    unsafe fn new(width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let hdc = CreateCompatibleDC(None);
+        if hdc.is_invalid() {
+            return None;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = null_mut();
+        let Ok(hbmp) = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(hdc);
+            return None;
+        };
+        if bits.is_null() {
+            let _ = DeleteObject(hbmp);
+            let _ = DeleteDC(hdc);
+            return None;
+        }
+        let old_obj = SelectObject(hdc, hbmp);
+        Some(Self {
+            hdc,
+            hbmp,
+            old_obj,
+            bits: bits as *mut u32,
+            width,
+            height,
+            painted_band: 0,
+        })
+    }
+
+    unsafe fn pixels_mut(&mut self) -> &mut [u32] {
+        let len = (self.width as usize) * (self.height as usize);
+        std::slice::from_raw_parts_mut(self.bits, len)
+    }
+}
+
+impl Drop for BorderSurface {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.hdc, self.old_obj);
+            let _ = DeleteObject(self.hbmp);
+            let _ = DeleteDC(self.hdc);
+        }
+    }
+}
+
+struct BorderOverlay {
+    hwnd: HWND,
+    visible: bool,
+    is_topmost: bool,
+    rect: (i32, i32, i32, i32),
+    color: u32,
+    stroke_px: u32,
+    radius_px: u32,
+    surface: Option<BorderSurface>,
+}
+
+impl BorderOverlay {
+    unsafe fn create(class_name: windows::core::PCWSTR) -> Option<Self> {
+        let hinstance = GetModuleHandleW(None).unwrap_or_default();
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            class_name,
+            w!("AeroSpaceWindowBorder"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            hinstance,
+            None,
+        ) else {
+            return None;
+        };
+
+        let enable = BOOL(1);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &enable as *const BOOL as *const c_void,
+            size_of::<BOOL>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_EXCLUDED_FROM_PEEK,
+            &enable as *const BOOL as *const c_void,
+            size_of::<BOOL>() as u32,
+        );
+
+        Some(Self {
+            hwnd,
+            visible: false,
+            is_topmost: false,
+            rect: (0, 0, 0, 0),
+            color: 0,
+            stroke_px: 0,
+            radius_px: 0,
+            surface: None,
+        })
+    }
+
+    unsafe fn hide(&mut self) {
+        if self.visible || IsWindowVisible(self.hwnd).as_bool() {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            self.visible = false;
+        }
+    }
+
+    unsafe fn destroy(mut self) {
+        self.surface.take();
+        if IsWindow(self.hwnd).as_bool() {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
 unsafe extern "system" fn border_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, CREATESTRUCTW, GWLP_USERDATA, WM_NCCREATE,
-    };
-
-    if msg == WM_NCCREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut BorderThreadState;
-    if ptr.is_null() {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let state = &mut *ptr;
-
-    match msg {
-        WM_BORDER_SYNC | WM_TIMER => {
-            sync_border_window(hwnd, state);
-            LRESULT(0)
-        }
-        WM_BORDER_SHUTDOWN => {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-            PostQuitMessage(0);
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            PostQuitMessage(0);
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-unsafe fn sync_border_window(overlay: HWND, state: &mut BorderThreadState) {
-    let desired = match state.desired.lock() {
-        Ok(g) => g.clone(),
-        Err(_) => return,
-    };
-
-    let hide = |state: &mut BorderThreadState| {
-        if state.rendered.visible {
-            let _ = ShowWindow(overlay, SW_HIDE);
-            state.rendered.visible = false;
-        }
-    };
-
-    if !desired.wm_enabled || !desired.config.enabled {
-        hide(state);
-        return;
-    }
-
-    let Some(wid) = desired.window_id else {
-        hide(state);
-        return;
-    };
-
-    let target = hwnd_from_id(wid);
-    if target.0.is_null()
-        || !IsWindow(target).as_bool()
-        || !IsWindowVisible(target).as_bool()
-        || IsIconic(target).as_bool()
-    {
-        hide(state);
-        return;
-    }
-
-    let Some(rect) = try_get_dwm_extended_frame_bounds(target) else {
-        hide(state);
-        return;
-    };
-    let x = rect.x.round() as i32;
-    let y = rect.y.round() as i32;
-    let w = rect.width.round() as i32;
-    let h = rect.height.round() as i32;
-    if w < 8 || h < 8 {
-        hide(state);
-        return;
-    }
-
-    if !desired.config.show_in_fullscreen && is_window_native_fullscreen(target, rect) {
-        hide(state);
-        return;
-    }
-
-    let target_is_topmost = (GetWindowLongW(target, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
-    let dpi = GetDpiForWindow(target);
-    let dpi_scale = if dpi >= 96 { dpi as f32 / 96.0 } else { 1.0 };
-    let scaled_width = ((desired.config.width as f32 * dpi_scale).round() as u32).max(1);
-    let scaled_radius = (desired.config.radius as f32 * dpi_scale).round() as u32;
-
-    let needs_redraw = !state.rendered.visible
-        || state.rendered.w != w
-        || state.rendered.h != h
-        || state.rendered.color != desired.config.color
-        || state.rendered.width != scaled_width
-        || state.rendered.radius != scaled_radius;
-
-    let needs_move = needs_redraw
-        || state.rendered.x != x
-        || state.rendered.y != y
-        || state.rendered.target_hwnd != target.0 as isize;
-
-    if needs_redraw {
-        let pixels = render_rounded_border_bgra(
-            w as usize,
-            h as usize,
-            scaled_width,
-            scaled_radius,
-            desired.config.color,
-            235,
-        );
-        apply_layered_bitmap(overlay, x, y, w, h, &pixels);
-    }
-
-    if needs_move || state.was_topmost != target_is_topmost {
-        sync_pos_and_z_order(overlay, target, x, y, w, h, target_is_topmost, state.was_topmost);
-        state.was_topmost = target_is_topmost;
-    }
-
-    state.rendered = RenderedState {
-        target_hwnd: target.0 as isize,
-        x,
-        y,
-        w,
-        h,
-        color: desired.config.color,
-        width: scaled_width,
-        radius: scaled_radius,
-        visible: true,
-    };
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn sync_pos_and_z_order(
-    overlay: HWND,
-    target: HWND,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    target_is_topmost: bool,
-    was_topmost: bool,
-) {
-    if target_is_topmost {
-        let _ = SetWindowPos(
-            overlay,
-            HWND_TOPMOST,
-            x,
-            y,
-            w,
-            h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-        return;
-    }
-
-    if was_topmost {
-        let _ = SetWindowPos(
-            overlay,
-            HWND_NOTOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
-    }
-
-    // Place overlay right above `target` in Z-order without covering popups or menus opened above it.
-    let mut prev = GetWindow(target, GW_HWNDPREV).unwrap_or(HWND(std::ptr::null_mut()));
-    if prev == overlay {
-        prev = GetWindow(prev, GW_HWNDPREV).unwrap_or(HWND(std::ptr::null_mut()));
-    }
-    let insert_after = if prev.0.is_null() { HWND_TOP } else { prev };
-    let _ = SetWindowPos(
-        overlay,
-        insert_after,
-        x,
-        y,
-        w,
-        h,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-    );
-}
-
-unsafe fn apply_layered_bitmap(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, bgra: &[u8]) {
-    let mem_dc = CreateCompatibleDC(HDC::default());
-    if mem_dc.is_invalid() {
-        return;
-    }
-
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h, // top-down DIB
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
+fn border_thread_main(shared: Arc<BorderShared>) {
+    unsafe {
+        let hinstance = GetModuleHandleW(None).unwrap_or_default();
+        let class_name = w!("AeroSpaceWindowBorderClass");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(border_wnd_proc),
+            hInstance: hinstance.into(),
+            lpszClassName: class_name,
             ..Default::default()
-        },
-        ..Default::default()
-    };
+        };
+        RegisterClassW(&wc);
 
-    let mut bits_ptr: *mut c_void = std::ptr::null_mut();
-    let Ok(hbmp) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) else {
-        let _ = DeleteDC(mem_dc);
-        return;
-    };
+        let Ok(wake_hwnd) = CreateWindowExW(
+            Default::default(),
+            class_name,
+            w!("AeroSpaceBorderWake"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            None,
+            hinstance,
+            None,
+        ) else {
+            tracing::error!("Failed to create border wake window");
+            return;
+        };
 
-    if !bits_ptr.is_null() {
-        std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits_ptr as *mut u8, bgra.len());
+        shared
+            .wake_hwnd
+            .store(wake_hwnd.0 as isize, Ordering::Release);
+
+        let mut overlays: HashMap<WindowId, BorderOverlay> = HashMap::new();
+        let mut timer_active = false;
+
+        let sync_now = |overlays: &mut HashMap<WindowId, BorderOverlay>,
+                        timer_active: &mut bool| {
+            let snapshot = {
+                let Ok(g) = shared.state.lock() else {
+                    return false;
+                };
+                if g.shutdown {
+                    return true;
+                }
+                g.clone()
+            };
+
+            let (any_visible, anim_hwnds) = sync_overlays(class_name, overlays, &snapshot);
+
+            let want_timer = any_visible && snapshot.anim_mode == AnimBorderMode::Idle;
+            if want_timer && !*timer_active {
+                SetTimer(wake_hwnd, POLL_TIMER_ID, POLL_INTERVAL_MS, None);
+                *timer_active = true;
+            } else if !want_timer && *timer_active {
+                let _ = KillTimer(wake_hwnd, POLL_TIMER_ID);
+                *timer_active = false;
+            }
+
+            if let Ok(mut g) = shared.state.lock() {
+                if snapshot.anim_mode != AnimBorderMode::Idle {
+                    g.anim_border_hwnds = anim_hwnds;
+                }
+                if g.applied_gen < snapshot.requested_gen {
+                    g.applied_gen = snapshot.requested_gen;
+                    shared.cv.notify_all();
+                }
+            }
+            false
+        };
+
+        let _ = sync_now(&mut overlays, &mut timer_active);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            match msg.message {
+                WM_SHUTDOWN_BORDERS => break,
+                WM_SYNC_BORDERS | WM_TIMER => {
+                    if sync_now(&mut overlays, &mut timer_active) {
+                        break;
+                    }
+                }
+                _ => {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+
+        if timer_active {
+            let _ = KillTimer(wake_hwnd, POLL_TIMER_ID);
+        }
+        shared.wake_hwnd.store(0, Ordering::Release);
+        for (_, overlay) in overlays.drain() {
+            overlay.destroy();
+        }
+        let _ = DestroyWindow(wake_hwnd);
     }
-
-    let old_obj = SelectObject(mem_dc, hbmp);
-    let pt_dst = POINT { x, y };
-    let size = SIZE { cx: w, cy: h };
-    let pt_src = POINT { x: 0, y: 0 };
-    let blend = BLENDFUNCTION {
-        BlendOp: AC_SRC_OVER as u8,
-        BlendFlags: 0,
-        SourceConstantAlpha: 255,
-        AlphaFormat: AC_SRC_ALPHA as u8,
-    };
-
-    let _ = UpdateLayeredWindow(
-        hwnd,
-        HDC::default(),
-        Some(&pt_dst),
-        Some(&size),
-        mem_dc,
-        Some(&pt_src),
-        windows::Win32::Foundation::COLORREF(0),
-        Some(&blend),
-        ULW_ALPHA,
-    );
-
-    SelectObject(mem_dc, old_obj);
-    let _ = DeleteObject(hbmp);
-    let _ = DeleteDC(mem_dc);
 }
 
-/// Renders a hollow, anti-aliased rounded rectangle border into a premultiplied BGRA pixel buffer.
-/// Skips interior pixels outside the border band for sub-millisecond rendering at 4K.
-pub fn render_rounded_border_bgra(
+unsafe fn sync_overlays(
+    class_name: windows::core::PCWSTR,
+    overlays: &mut HashMap<WindowId, BorderOverlay>,
+    snapshot: &BorderSnapshot,
+) -> (bool, HashMap<WindowId, (isize, i32, i32)>) {
+    let mut anim_hwnds: HashMap<WindowId, (isize, i32, i32)> = HashMap::new();
+    let active_set: HashSet<WindowId> = snapshot.managed.iter().copied().collect();
+    let stale: Vec<WindowId> = overlays
+        .keys()
+        .copied()
+        .filter(|wid| !active_set.contains(wid) || !IsWindow(hwnd_from_id(*wid)).as_bool())
+        .collect();
+    for wid in stale {
+        if let Some(ov) = overlays.remove(&wid) {
+            ov.destroy();
+        }
+    }
+
+    if !snapshot.wm_enabled || !snapshot.config.enabled {
+        for ov in overlays.values_mut() {
+            ov.hide();
+        }
+        return (false, anim_hwnds);
+    }
+
+    let park_x = offscreen_park_x();
+    let mut any_visible = false;
+
+    for &wid in &snapshot.managed {
+        let in_anim = snapshot.anim_mode != AnimBorderMode::Idle;
+        let is_anim_moving = in_anim && snapshot.anim_moving.contains(&wid);
+
+        if in_anim && !is_anim_moving {
+            if let Some(ov) = overlays.get_mut(&wid) {
+                ov.hide();
+            }
+            continue;
+        }
+
+        if !is_anim_moving && snapshot.hidden_or_parked.contains(&wid) {
+            if let Some(ov) = overlays.get_mut(&wid) {
+                ov.hide();
+            }
+            continue;
+        }
+
+        let target = hwnd_from_id(wid);
+        if !IsWindow(target).as_bool()
+            || !IsWindowVisible(target).as_bool()
+            || IsIconic(target).as_bool()
+            || is_dwm_cloaked(target)
+        {
+            if let Some(ov) = overlays.get_mut(&wid) {
+                ov.hide();
+            }
+            continue;
+        }
+
+        let Some(ext) = try_get_dwm_extended_frame_bounds(target) else {
+            if let Some(ov) = overlays.get_mut(&wid) {
+                ov.hide();
+            }
+            continue;
+        };
+
+        let raw_x = ext.x.round() as i32;
+        let y = ext.y.round() as i32;
+        let w = ext.width.round() as i32;
+        let h = ext.height.round() as i32;
+        if w < 4 || h < 4 {
+            if let Some(ov) = overlays.get_mut(&wid) {
+                ov.hide();
+            }
+            continue;
+        }
+
+        let is_fs = !snapshot.config.show_in_fullscreen
+            && (snapshot.wm_fullscreen.contains(&wid) || is_hwnd_native_fullscreen(target, ext));
+        if is_fs {
+            if let Some(ov) = overlays.get_mut(&wid) {
+                ov.hide();
+            }
+            continue;
+        }
+
+        // During `ParkedForAnim`, park moving borders off-screen (still WS_VISIBLE) so their DWM
+        // thumbnails stay live at 120Hz without leaking behind ScrollAnimator's transparent gaps.
+        let x = if snapshot.anim_mode == AnimBorderMode::ParkedForAnim {
+            park_x
+        } else {
+            raw_x
+        };
+
+        let color = if Some(wid) == snapshot.focused {
+            snapshot.config.color
+        } else {
+            snapshot.config.unfocused_color
+        };
+
+        let dpi = GetDpiForWindow(target);
+        let scale = if dpi > 0 {
+            (dpi as f64 / 96.0).max(1.0)
+        } else {
+            1.0
+        };
+        let stroke_px = ((snapshot.config.width as f64) * scale)
+            .round()
+            .max(1.0) as u32;
+        let radius_px = if window_prefers_square_corners(target) {
+            0
+        } else {
+            ((snapshot.config.radius as f64) * scale).round().max(0.0) as u32
+        };
+
+        let ov = match overlays.entry(wid) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let Some(created) = BorderOverlay::create(class_name) else {
+                    continue;
+                };
+                e.insert(created)
+            }
+        };
+
+        let size_changed = ov.rect.2 != w || ov.rect.3 != h || ov.surface.is_none();
+        let pos_changed = ov.rect.0 != x || ov.rect.1 != y;
+        let style_changed =
+            ov.color != color || ov.stroke_px != stroke_px || ov.radius_px != radius_px;
+
+        let mut updated_pos_via_ulw = false;
+        if size_changed || style_changed {
+            if size_changed {
+                ov.surface = BorderSurface::new(w, h);
+            }
+            let Some(ref mut surf) = ov.surface else {
+                continue;
+            };
+            let prev_band = surf.painted_band;
+            let new_band = render_rounded_border_band(
+                surf.pixels_mut(),
+                w as usize,
+                h as usize,
+                color,
+                stroke_px,
+                radius_px,
+                prev_band,
+            );
+            surf.painted_band = new_band;
+
+            let pt_dst = POINT { x, y };
+            let pt_src = POINT { x: 0, y: 0 };
+            let size = SIZE { cx: w, cy: h };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                ov.hwnd,
+                None,
+                Some(&pt_dst),
+                Some(&size),
+                surf.hdc,
+                Some(&pt_src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            ov.rect = (x, y, w, h);
+            ov.color = color;
+            ov.stroke_px = stroke_px;
+            ov.radius_px = radius_px;
+            updated_pos_via_ulw = true;
+        }
+
+        let actually_visible = IsWindowVisible(ov.hwnd).as_bool();
+        if snapshot.anim_mode == AnimBorderMode::ParkedForAnim {
+            if pos_changed && !updated_pos_via_ulw {
+                let _ = SetWindowPos(
+                    ov.hwnd,
+                    HWND(null_mut()),
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOSIZE
+                        | SWP_NOZORDER
+                        | SWP_NOACTIVATE
+                        | SWP_NOSENDCHANGING
+                        | SWP_NOREDRAW,
+                );
+                ov.rect = (x, y, w, h);
+            }
+            if !actually_visible {
+                let _ = ShowWindow(ov.hwnd, SW_SHOWNOACTIVATE);
+            }
+            ov.visible = true;
+            anim_hwnds.insert(wid, (ov.hwnd.0 as isize, w, h));
+            any_visible = true;
+            continue;
+        }
+
+        let target_topmost = (GetWindowLongW(target, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+        let prev = GetWindow(target, GW_HWNDPREV).unwrap_or(HWND(null_mut()));
+        let z_ok = prev == ov.hwnd && ov.is_topmost == target_topmost;
+
+        if !actually_visible || !ov.visible || !z_ok || (pos_changed && !updated_pos_via_ulw) {
+            if ov.is_topmost != target_topmost {
+                let band_hwnd = if target_topmost {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                };
+                let _ = SetWindowPos(
+                    ov.hwnd,
+                    band_hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_NOREDRAW,
+                );
+                ov.is_topmost = target_topmost;
+            }
+
+            let mut flags = SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_SHOWWINDOW | SWP_NOREDRAW;
+            if updated_pos_via_ulw || !pos_changed {
+                flags |= SWP_NOMOVE | SWP_NOSIZE;
+            } else {
+                flags |= SWP_NOSIZE;
+            }
+
+            let insert_after = if prev == ov.hwnd {
+                flags |= SWP_NOZORDER;
+                HWND(null_mut())
+            } else if prev.0.is_null() {
+                if target_topmost {
+                    HWND_TOPMOST
+                } else {
+                    HWND_TOP
+                }
+            } else if !target_topmost
+                && (GetWindowLongW(prev, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0
+            {
+                HWND_TOP
+            } else {
+                prev
+            };
+
+            let _ = SetWindowPos(ov.hwnd, insert_after, x, y, w, h, flags);
+            if !IsWindowVisible(ov.hwnd).as_bool() {
+                let _ = ShowWindow(ov.hwnd, SW_SHOWNOACTIVATE);
+            }
+            ov.rect = (x, y, w, h);
+            ov.visible = true;
+        }
+
+        if is_anim_moving {
+            anim_hwnds.insert(wid, (ov.hwnd.0 as isize, w, h));
+        }
+        any_visible = true;
+    }
+
+    (any_visible, anim_hwnds)
+}
+
+/// Renders an anti-aliased inset rounded-rectangle ring into a premultiplied BGRA pixel buffer.
+///
+/// Only touches the outer perimeter band (`max(prev_band, new_band)`), leaving the transparent
+/// interior untouched so focus-switch color repaints complete in sub-millisecond time.
+pub fn render_rounded_border_band(
+    buf: &mut [u32],
     width: usize,
     height: usize,
-    thickness: u32,
+    color_rgb: u32,
+    stroke: u32,
     radius: u32,
-    rgb: u32,
-    alpha: u8,
-) -> Vec<u8> {
-    let mut buf = vec![0u8; width * height * 4];
-    if width == 0 || height == 0 || thickness == 0 || alpha == 0 {
-        return buf;
+    prev_band: usize,
+) -> usize {
+    if width == 0 || height == 0 || buf.len() < width * height {
+        return 0;
     }
+    let wf = width as f64;
+    let hf = height as f64;
+    let half_w = wf * 0.5;
+    let half_h = hf * 0.5;
+    let s = (stroke as f64).clamp(1.0, half_w.min(half_h));
+    let r_out = (radius as f64).clamp(0.0, half_w.min(half_h));
+    let r_in = (r_out - s).max(0.0);
+    let inner_hw = (half_w - s).max(0.0);
+    let inner_hh = (half_h - s).max(0.0);
 
-    let r_c = ((rgb >> 16) & 0xFF) as f32;
-    let g_c = ((rgb >> 8) & 0xFF) as f32;
-    let b_c = (rgb & 0xFF) as f32;
-    let max_alpha = alpha as f32 / 255.0;
+    let r = ((color_rgb >> 16) & 0xFF) as f64;
+    let g = ((color_rgb >> 8) & 0xFF) as f64;
+    let b = (color_rgb & 0xFF) as f64;
 
-    let w_f = width as f32;
-    let h_f = height as f32;
-    let t = (thickness as f32).min(w_f / 2.0).min(h_f / 2.0);
-    let r_out = (radius as f32).min(w_f / 2.0).min(h_f / 2.0);
-    let r_in = (r_out - t).max(0.0);
+    let new_band = ((r_out.ceil().max(s.ceil()) as usize) + 2).min(width.min(height) / 2 + 1);
+    let band = new_band.max(prev_band).min(width.min(height) / 2 + 1);
 
-    let cx = w_f / 2.0;
-    let cy = h_f / 2.0;
-    let half_w = w_f / 2.0;
-    let half_h = h_f / 2.0;
-    let in_half_w = (half_w - t).max(0.0);
-    let in_half_h = (half_h - t).max(0.0);
+    let paint_pixel = |px: usize, py: usize| -> u32 {
+        let cx = (px as f64 + 0.5) - half_w;
+        let cy = (py as f64 + 0.5) - half_h;
+        let d_out = rounded_rect_sdf(cx, cy, half_w, half_h, r_out);
+        let d_in = rounded_rect_sdf(cx, cy, inner_hw, inner_hh, r_in);
+        let a_out = (0.5 - d_out).clamp(0.0, 1.0);
+        let a_in = (d_in + 0.5).clamp(0.0, 1.0);
+        let alpha = a_out * a_in;
+        if alpha <= 0.001 {
+            return 0;
+        }
+        let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u32;
+        let pr = ((r * alpha).round().clamp(0.0, 255.0)) as u32;
+        let pg = ((g * alpha).round().clamp(0.0, 255.0)) as u32;
+        let pb = ((b * alpha).round().clamp(0.0, 255.0)) as u32;
+        (a << 24) | (pr << 16) | (pg << 8) | pb
+    };
 
-    // Interior rectangle strictly inside the rounded inner box where coverage is guaranteed 0.
-    let margin = (t + r_out).ceil() as usize + 1;
-    let skip_x0 = margin.min(width);
-    let skip_x1 = width.saturating_sub(margin);
-    let skip_y0 = margin.min(height);
-    let skip_y1 = height.saturating_sub(margin);
-
-    for y in 0..height {
-        let py = (y as f32 + 0.5) - cy;
-        let in_y_skip = y >= skip_y0 && y < skip_y1;
-        let mut x = 0;
-        while x < width {
-            if in_y_skip && x == skip_x0 && skip_x0 < skip_x1 {
-                x = skip_x1;
-                continue;
-            }
-            let px = (x as f32 + 0.5) - cx;
-
-            let d_out = sd_rounded_box(px, py, half_w, half_h, r_out);
-            let d_in = sd_rounded_box(px, py, in_half_w, in_half_h, r_in);
-
-            let cov_out = (0.5 - d_out).clamp(0.0, 1.0);
-            let cov_in = (0.5 - d_in).clamp(0.0, 1.0);
-            let cov = (cov_out - cov_in).clamp(0.0, 1.0) * max_alpha;
-
-            if cov > 0.0 {
-                let a = (cov * 255.0).round() as u8;
-                let idx = (y * width + x) * 4;
-                buf[idx] = (b_c * cov).round() as u8;
-                buf[idx + 1] = (g_c * cov).round() as u8;
-                buf[idx + 2] = (r_c * cov).round() as u8;
-                buf[idx + 3] = a;
-            }
-            x += 1;
+    let top_end = band.min(height);
+    for py in 0..top_end {
+        let row = py * width;
+        for px in 0..width {
+            buf[row + px] = paint_pixel(px, py);
         }
     }
 
-    buf
+    let bot_start = height.saturating_sub(band).max(top_end);
+    for py in bot_start..height {
+        let row = py * width;
+        for px in 0..width {
+            buf[row + px] = paint_pixel(px, py);
+        }
+    }
+
+    let left_end = band.min(width);
+    let right_start = width.saturating_sub(band).max(left_end);
+    for py in top_end..bot_start {
+        let row = py * width;
+        for px in 0..left_end {
+            buf[row + px] = paint_pixel(px, py);
+        }
+        for px in right_start..width {
+            buf[row + px] = paint_pixel(px, py);
+        }
+    }
+
+    new_band
 }
 
 #[inline]
-fn sd_rounded_box(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
-    let qx = px.abs() - (bx - r);
-    let qy = py.abs() - (by - r);
-    let ox = qx.max(0.0);
-    let oy = qy.max(0.0);
-    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+fn rounded_rect_sdf(cx: f64, cy: f64, half_w: f64, half_h: f64, r: f64) -> f64 {
+    let qx = cx.abs() - (half_w - r);
+    let qy = cy.abs() - (half_h - r);
+    let out_x = qx.max(0.0);
+    let out_y = qy.max(0.0);
+    (out_x * out_x + out_y * out_y).sqrt() + qx.max(qy).min(0.0) - r
 }
 
-unsafe fn is_window_native_fullscreen(hwnd: HWND, win_rect: Rect) -> bool {
+unsafe fn is_dwm_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    let res = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut c_void,
+        size_of::<u32>() as u32,
+    );
+    res.is_ok() && cloaked != 0
+}
+
+unsafe fn window_prefers_square_corners(hwnd: HWND) -> bool {
+    let mut pref: u32 = 0;
+    let res = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &mut pref as *mut u32 as *mut c_void,
+        size_of::<u32>() as u32,
+    );
+    res.is_ok() && pref == DWMWCP_DONOTROUND
+}
+
+unsafe fn is_hwnd_native_fullscreen(hwnd: HWND, win_rect: Rect) -> bool {
     let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     if hmon.is_invalid() {
         return false;
@@ -570,10 +943,6 @@ unsafe fn is_window_native_fullscreen(hwnd: HWND, win_rect: Rect) -> bool {
     is_rect_native_fullscreen(win_rect, mon_rect, work_rect, has_thickframe)
 }
 
-/// Detects native OS / browser HTML5 / F11 fullscreen windows covering the entire monitor.
-/// When a taskbar is visible (`mon_rect != work_rect`), any window covering `mon_rect` (including
-/// the taskbar band) is fullscreen; when taskbar is auto-hidden (`mon_rect == work_rect`), requires
-/// borderless fullscreen (`!has_thickframe`).
 pub fn is_rect_native_fullscreen(
     win: Rect,
     mon: Rect,

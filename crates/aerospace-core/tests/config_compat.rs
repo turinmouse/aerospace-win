@@ -334,6 +334,7 @@ fn focused_border_config_defaults_and_validation() {
         [focused-border]
         enabled = true
         color = '#ff5500'
+        unfocused-color = '#2a3038'
         width = 4
         radius = 10
         show-in-fullscreen = true
@@ -349,6 +350,7 @@ fn focused_border_config_defaults_and_validation() {
     );
     assert!(custom.errors.is_empty(), "errors: {:?}", custom.errors);
     assert_eq!(custom.config.focused_border.color, 0xFF5500);
+    assert_eq!(custom.config.focused_border.unfocused_color, 0x2A3038);
     assert_eq!(custom.config.focused_border.width, 4);
     assert_eq!(custom.config.focused_border.radius, 10);
     assert!(custom.config.focused_border.show_in_fullscreen);
