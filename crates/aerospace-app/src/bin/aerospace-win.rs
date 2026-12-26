@@ -33,6 +33,10 @@ use aerospace_win32::tray::{
     start_tray_thread, update_tray_snapshot, TrayAction, TraySnapshot, TrayWindowEntry,
     TrayWorkspaceEntry,
 };
+use aerospace_win32::workspace_bar::{
+    MonitorBarSpec, WorkspaceBarController, WorkspaceBarItem, WorkspaceBarSnapshot,
+    WorkspaceChipState,
+};
 use aerospace_win32::windows_api::{
     batch_park_windows_offscreen, batch_set_window_rects, close_window, dwm_flush,
     ensure_window_onscreen, enumerate_windows, focus_window, get_cursor_pos,
@@ -401,6 +405,22 @@ fn main() -> ExitCode {
     } else {
         None
     };
+    let mut workspace_bar = if !opts.no_manage_windows {
+        let (bar_tx, bar_rx) = mpsc::channel();
+        let tx_bar = tx.clone();
+        thread::spawn(move || {
+            while let Ok(act) = bar_rx.recv() {
+                if tx_bar.send(DaemonMsg::Tray(act)).is_err() {
+                    break;
+                }
+            }
+        });
+        let ctrl = WorkspaceBarController::start(bar_tx);
+        ctrl.sync(build_workspace_bar_snapshot(&state));
+        Some(ctrl)
+    } else {
+        None
+    };
     flush_effects(
         &mut state,
         &mut subscribers,
@@ -410,6 +430,7 @@ fn main() -> ExitCode {
         &cursor_trail,
         &scroll_animator,
         &mut mouse_lock,
+        &workspace_bar,
         opts.no_manage_windows,
     );
 
@@ -527,6 +548,7 @@ fn main() -> ExitCode {
                     &cursor_trail,
                     &scroll_animator,
                     &mut mouse_lock,
+                    &workspace_bar,
                     opts.no_manage_windows,
                 );
                 state_may_have_changed = true;
@@ -542,6 +564,7 @@ fn main() -> ExitCode {
                     &cursor_trail,
                     &scroll_animator,
                     &mut mouse_lock,
+                    &workspace_bar,
                     opts.no_manage_windows,
                 );
                 state_may_have_changed = true;
@@ -567,6 +590,7 @@ fn main() -> ExitCode {
                         &cursor_trail,
                         &scroll_animator,
                         &mut mouse_lock,
+                        &workspace_bar,
                         opts.no_manage_windows,
                     );
                     state_may_have_changed = true;
@@ -590,6 +614,7 @@ fn main() -> ExitCode {
                         &cursor_trail,
                         &scroll_animator,
                         &mut mouse_lock,
+                        &workspace_bar,
                         opts.no_manage_windows,
                     );
                     state_may_have_changed = true;
@@ -606,6 +631,7 @@ fn main() -> ExitCode {
                         &cursor_trail,
                         &scroll_animator,
                         &mut mouse_lock,
+                        &workspace_bar,
                         opts.no_manage_windows,
                     );
                     if !opts.no_manage_windows && !parked_niri.is_empty() {
@@ -616,6 +642,9 @@ fn main() -> ExitCode {
                                 .map(|wid| (wid, is_window_in_visible_niri_workspace(&state, wid)))
                                 .collect();
                         batch_park_windows_offscreen(&repark);
+                    }
+                    if let Some(ref wb) = workspace_bar {
+                        wb.force_sync(build_workspace_bar_snapshot(&state));
                     }
                     state_may_have_changed = true;
                 }
@@ -633,6 +662,7 @@ fn main() -> ExitCode {
                         &cursor_trail,
                         &scroll_animator,
                         &mut mouse_lock,
+                        &workspace_bar,
                         opts.no_manage_windows,
                     );
                     state_may_have_changed = true;
@@ -653,6 +683,7 @@ fn main() -> ExitCode {
                             &cursor_trail,
                             &scroll_animator,
                             &mut mouse_lock,
+                            &workspace_bar,
                             opts.no_manage_windows,
                         );
                         state_may_have_changed = true;
@@ -678,6 +709,7 @@ fn main() -> ExitCode {
                     &cursor_trail,
                     &scroll_animator,
                     &mut mouse_lock,
+                    &workspace_bar,
                     opts.no_manage_windows,
                 );
                 state_may_have_changed = true;
@@ -701,6 +733,7 @@ fn main() -> ExitCode {
                     &cursor_trail,
                     &scroll_animator,
                     &mut mouse_lock,
+                    &workspace_bar,
                     opts.no_manage_windows,
                 );
                 let _ = reply_tx.send(answer);
@@ -753,6 +786,9 @@ fn main() -> ExitCode {
     }
     if let Some(ref mut ml) = mouse_lock {
         ml.shutdown();
+    }
+    if let Some(ref mut wb) = workspace_bar {
+        wb.shutdown();
     }
     if !opts.no_manage_windows {
         for wid in hidden_by_wm {
@@ -1033,6 +1069,7 @@ fn flush_effects(
     cursor_trail: &Option<CursorTrailController>,
     scroll_animator: &Option<ScrollAnimator>,
     mouse_lock: &mut Option<MouseLockController>,
+    workspace_bar: &Option<WorkspaceBarController>,
     no_manage_windows: bool,
 ) {
     if let Some(ref mut ml) = mouse_lock {
@@ -1360,6 +1397,101 @@ fn flush_effects(
     }
     if !no_manage_windows {
         update_tray_snapshot(build_tray_snapshot(state));
+        if let Some(ref wb) = workspace_bar {
+            wb.sync(build_workspace_bar_snapshot(state));
+        }
+    }
+}
+
+fn build_workspace_bar_snapshot(state: &WmState) -> WorkspaceBarSnapshot {
+    let mut ws_names: Vec<String> = state.workspaces.keys().cloned().collect();
+    ws_names.sort_by(|a, b| compare_logical(a, b));
+
+    // Group active/occupied workspaces by monitor so multi-monitor setups show e.g. `1 3 | 2`.
+    let mut monitor_groups: Vec<Vec<String>> = Vec::with_capacity(state.monitors.len());
+    for mon in &state.monitors {
+        let group: Vec<String> = ws_names
+            .iter()
+            .filter(|name| {
+                let Some(ws) = state.workspaces.get(name.as_str()) else {
+                    return false;
+                };
+                if ws.monitor_id != mon.info.id {
+                    return false;
+                }
+                state.focus.workspace == **name
+                    || mon.visible_workspace == **name
+                    || !state.is_workspace_empty(name)
+                    || state.config.workspace_bar.show_empty
+            })
+            .cloned()
+            .collect();
+        if !group.is_empty() {
+            monitor_groups.push(group);
+        }
+    }
+
+    let monitors = state
+        .monitors
+        .iter()
+        .map(|mon| {
+            let mut items = Vec::new();
+            for (group_idx, group) in monitor_groups.iter().enumerate() {
+                if group_idx > 0 {
+                    items.push(WorkspaceBarItem {
+                        label: String::new(),
+                        workspace_target: None,
+                        state: WorkspaceChipState::Separator,
+                    });
+                }
+                for name in group {
+                    let is_focused_global = state.focus.workspace == *name;
+                    let is_visible_any = state.is_workspace_visible(name);
+                    let occupied = !state.is_workspace_empty(name);
+                    let chip_state = if is_focused_global {
+                        WorkspaceChipState::Focused
+                    } else if is_visible_any {
+                        WorkspaceChipState::Visible
+                    } else if occupied {
+                        WorkspaceChipState::Occupied
+                    } else {
+                        WorkspaceChipState::Empty
+                    };
+                    items.push(WorkspaceBarItem {
+                        label: name.clone(),
+                        workspace_target: Some(name.clone()),
+                        state: chip_state,
+                    });
+                }
+            }
+            if state.focus.monitor_id == mon.info.id {
+                if !state.enabled {
+                    items.push(WorkspaceBarItem {
+                        label: "PAUSED".to_string(),
+                        workspace_target: None,
+                        state: WorkspaceChipState::ModeBadge,
+                    });
+                } else if state.active_mode != "main" {
+                    items.push(WorkspaceBarItem {
+                        label: state.active_mode.to_uppercase(),
+                        workspace_target: None,
+                        state: WorkspaceChipState::ModeBadge,
+                    });
+                }
+            }
+            MonitorBarSpec {
+                monitor_id: mon.info.id,
+                monitor_rect: mon.info.rect,
+                items,
+            }
+        })
+        .collect();
+
+    WorkspaceBarSnapshot {
+        enabled: state.enabled,
+        config: state.config.workspace_bar.clone(),
+        accent_rgb: state.config.focused_border.color,
+        monitors,
     }
 }
 

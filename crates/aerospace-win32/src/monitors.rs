@@ -101,8 +101,8 @@ fn is_taskbar_auto_hide() -> bool {
     }
 }
 
-fn enumerate_visible_taskbar_rects() -> Vec<Rect> {
-    let mut rects = Vec::new();
+pub fn enumerate_visible_taskbars() -> Vec<(isize, Rect)> {
+    let mut bars = Vec::new();
     let classes = [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")];
     unsafe {
         for class_name in classes {
@@ -119,18 +119,28 @@ fn enumerate_visible_taskbar_rects() -> Vec<Rect> {
                 if IsWindowVisible(found).as_bool() {
                     let mut r = RECT::default();
                     if GetWindowRect(found, &mut r).is_ok() {
-                        rects.push(Rect::new(
-                            r.left as f64,
-                            r.top as f64,
-                            (r.right - r.left) as f64,
-                            (r.bottom - r.top) as f64,
+                        bars.push((
+                            found.0 as isize,
+                            Rect::new(
+                                r.left as f64,
+                                r.top as f64,
+                                (r.right - r.left) as f64,
+                                (r.bottom - r.top) as f64,
+                            ),
                         ));
                     }
                 }
             }
         }
     }
-    rects
+    bars
+}
+
+pub fn enumerate_visible_taskbar_rects() -> Vec<Rect> {
+    enumerate_visible_taskbars()
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect()
 }
 
 unsafe extern "system" fn monitor_enum_proc(

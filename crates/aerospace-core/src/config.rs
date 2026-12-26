@@ -36,8 +36,10 @@ pub const TOP_LEVEL_KEYS: &[&str] = &[
     "mode",
     "gaps",
     "focus-follows-mouse",
+    "lock-mouse-to-monitor",
     "focused-border",
     "cursor-trail",
+    "workspace-bar",
     "niri",
     "workspace-to-monitor-force-assignment",
     "on-window-detected",
@@ -227,6 +229,31 @@ impl Default for CursorTrailConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceBarPosition {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceBarConfig {
+    pub enabled: bool,
+    pub position: WorkspaceBarPosition,
+    pub offset_x: i32,
+    pub show_empty: bool,
+}
+
+impl Default for WorkspaceBarConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position: WorkspaceBarPosition::Left,
+            offset_x: 8,
+            show_empty: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NiriCenterFocused {
     Never,
     OnOverflow,
@@ -313,6 +340,7 @@ pub struct Config {
     pub lock_mouse_to_monitor: bool,
     pub focused_border: FocusedBorderConfig,
     pub cursor_trail: CursorTrailConfig,
+    pub workspace_bar: WorkspaceBarConfig,
     pub niri: NiriConfig,
     pub workspace_to_monitor_force_assignment: IndexMap<String, Vec<MonitorDescription>>,
     pub on_window_detected: Vec<OnWindowDetectedCallback>,
@@ -345,6 +373,7 @@ impl Config {
             lock_mouse_to_monitor: false,
             focused_border: FocusedBorderConfig::default(),
             cursor_trail: CursorTrailConfig::default(),
+            workspace_bar: WorkspaceBarConfig::default(),
             niri: NiriConfig::default(),
             workspace_to_monitor_force_assignment: IndexMap::new(),
             on_window_detected: Vec::new(),
@@ -639,6 +668,11 @@ pub fn parse_config_with_env(toml_str: &str, base_env: &IndexMap<String, String>
             "cursor-trail" => {
                 if let Some(trail) = parse_cursor_trail(val, &mut errors) {
                     config.cursor_trail = trail;
+                }
+            }
+            "workspace-bar" => {
+                if let Some(bar) = parse_workspace_bar(val, &mut errors) {
+                    config.workspace_bar = bar;
                 }
             }
             "niri" => {
@@ -1254,6 +1288,51 @@ fn parse_focused_border(
                 }
             }
             unknown => errors.push(format!("focused-border.{unknown}: Unknown key")),
+        }
+    }
+    Some(cfg)
+}
+
+fn parse_workspace_bar(
+    val: &toml::Value,
+    errors: &mut Vec<String>,
+) -> Option<WorkspaceBarConfig> {
+    let table = expect_non_empty_table(val, "workspace-bar", errors)?;
+    let mut cfg = WorkspaceBarConfig::default();
+    for (k, v) in table {
+        let path = format!("workspace-bar.{k}");
+        match k.as_str() {
+            "enabled" => {
+                if let Some(b) = expect_bool(v, &path, errors) {
+                    cfg.enabled = b;
+                }
+            }
+            "position" => {
+                if let Some(s) = expect_string(v, &path, errors) {
+                    match s {
+                        "left" => cfg.position = WorkspaceBarPosition::Left,
+                        "right" => cfg.position = WorkspaceBarPosition::Right,
+                        other => errors.push(format!(
+                            "{path}: Can't parse '{other}'. Possible values: (left|right)"
+                        )),
+                    }
+                }
+            }
+            "offset-x" => {
+                if let Some(n) = expect_int(v, &path, errors) {
+                    if (0..=2000).contains(&n) {
+                        cfg.offset_x = n as i32;
+                    } else {
+                        errors.push(format!("{path}: Must be in range 0..=2000"));
+                    }
+                }
+            }
+            "show-empty" => {
+                if let Some(b) = expect_bool(v, &path, errors) {
+                    cfg.show_empty = b;
+                }
+            }
+            other => errors.push(format!("workspace-bar: Unknown key '{other}'")),
         }
     }
     Some(cfg)

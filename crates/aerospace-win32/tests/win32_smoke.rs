@@ -399,3 +399,66 @@ fn mouse_lock_clamps_points_to_focused_monitor_bounds() {
     );
     assert_eq!(clamp_point_to_bounds(100, 100, 0, 0, 0, 0), None);
 }
+
+#[test]
+fn workspace_bar_layout_hit_test_and_origin() {
+    use aerospace_core::config::WorkspaceBarPosition;
+    use aerospace_win32::workspace_bar::{
+        compute_bar_layout, compute_bar_window_origin, hit_test_bar_chips, WorkspaceBarItem,
+        WorkspaceChipState,
+    };
+
+    let items = vec![
+        WorkspaceBarItem {
+            label: "1".into(),
+            workspace_target: Some("1".into()),
+            state: WorkspaceChipState::Occupied,
+        },
+        WorkspaceBarItem {
+            label: String::new(),
+            workspace_target: None,
+            state: WorkspaceChipState::Separator,
+        },
+        WorkspaceBarItem {
+            label: "3".into(),
+            workspace_target: Some("3".into()),
+            state: WorkspaceChipState::Focused,
+        },
+        WorkspaceBarItem {
+            label: "SERVICE".into(),
+            workspace_target: None,
+            state: WorkspaceChipState::ModeBadge,
+        },
+    ];
+    let (bar_w, chips) = compute_bar_layout(&items, 32);
+    assert_eq!(chips.len(), 4);
+    assert_eq!(bar_w, chips[3].x + chips[3].width);
+    assert!(chips[1].width < chips[0].width);
+
+    assert_eq!(
+        hit_test_bar_chips(&chips, chips[0].x + 2, chips[0].y + 2),
+        Some("1")
+    );
+    assert_eq!(
+        hit_test_bar_chips(&chips, chips[1].x + 2, chips[1].y + 2),
+        None
+    );
+    assert_eq!(
+        hit_test_bar_chips(&chips, chips[2].x + 2, chips[2].y + 2),
+        Some("3")
+    );
+    assert_eq!(
+        hit_test_bar_chips(&chips, chips[3].x + 2, chips[3].y + 2),
+        None
+    );
+
+    let tb = Rect::new(2560.0, 0.0, 3840.0, 48.0);
+    assert_eq!(
+        compute_bar_window_origin(tb, bar_w, 34, WorkspaceBarPosition::Left, 8),
+        (2568, 7)
+    );
+    assert_eq!(
+        compute_bar_window_origin(tb, bar_w, 34, WorkspaceBarPosition::Right, 12),
+        (6400 - bar_w - 12, 7)
+    );
+}

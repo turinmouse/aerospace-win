@@ -8,3 +8,4 @@ pub mod scroll_animator;
 pub mod system;
 pub mod tray;
 pub mod windows_api;
+pub mod workspace_bar;
