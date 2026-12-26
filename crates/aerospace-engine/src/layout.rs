@@ -104,6 +104,12 @@ fn layout_container(
     };
     let n = container.children.len();
     if n == 0 {
+        if container.layout == Layout::Niri {
+            if let Some(c_mut) = state.containers.get_mut(&cid) {
+                c_mut.scroll_offset = 0.0;
+                c_mut.niri_scroll_initialized = false;
+            }
+        }
         return;
     }
 
@@ -113,26 +119,53 @@ fn layout_container(
             let target_dim = match orientation {
                 Orientation::Horizontal => width,
                 Orientation::Vertical => height,
-            };
+            }
+            .max(1.0);
             let raw_gap = match orientation {
                 Orientation::Horizontal => gaps.inner_horizontal as f64,
                 Orientation::Vertical => gaps.inner_vertical as f64,
             };
 
-            let sum_weights: f64 = container
+            let raw_weights: Vec<f64> = container
                 .children
                 .iter()
-                .map(|ch| container.weights.get(ch).copied().unwrap_or(1.0))
-                .sum();
-            let delta = (target_dim - sum_weights) / n as f64;
+                .map(|ch| container.weights.get(ch).copied().unwrap_or(1.0).max(0.0))
+                .collect();
+            let sum_weights: f64 = raw_weights.iter().sum();
+
+            let mut child_dims: Vec<f64> = if sum_weights > 0.0 {
+                let scale = target_dim / sum_weights;
+                raw_weights.iter().map(|&w| (w * scale).max(1.0)).collect()
+            } else {
+                vec![(target_dim / n as f64).max(1.0); n]
+            };
+
+            let total_dim: f64 = child_dims.iter().sum();
+            if total_dim > target_dim {
+                let excess = total_dim - target_dim;
+                let reducible: f64 = child_dims.iter().map(|&w| (w - 1.0).max(0.0)).sum();
+                if reducible > 0.0 {
+                    let factor = (excess / reducible).min(1.0);
+                    for w in &mut child_dims {
+                        let slack = (*w - 1.0).max(0.0);
+                        *w -= slack * factor;
+                    }
+                }
+                let new_total: f64 = child_dims.iter().sum();
+                if new_total > target_dim && new_total > 0.0 {
+                    let s = target_dim / new_total;
+                    for w in &mut child_dims {
+                        *w *= s;
+                    }
+                }
+            }
 
             let mut point = origin;
             let mut virtual_point = virtual_rect.top_left();
             let last_idx = n - 1;
 
             for (i, &child) in container.children.iter().enumerate() {
-                let prev_w = container.weights.get(&child).copied().unwrap_or(1.0);
-                let w_i = (prev_w + delta).max(1.0);
+                let w_i = child_dims[i];
                 if let Some(c_mut) = state.containers.get_mut(&cid) {
                     c_mut.weights.insert(child, w_i);
                 }
@@ -241,6 +274,39 @@ fn layout_container(
             );
         }
     }
+}
+
+const MIN_SEAM_PEEK_PX: f64 = 120.0;
+
+fn clip_niri_column_for_seam(
+    s0: f64,
+    s1: f64,
+    viewport: f64,
+    is_focused: bool,
+    has_neighbor_neg: bool,
+    has_neighbor_pos: bool,
+) -> Option<(f64, f64)> {
+    if !(s1 > 1.0 && s0 < viewport - 1.0) {
+        return None;
+    }
+    let mut phys_s0 = s0;
+    let mut phys_s1 = s1;
+    let mut clipped = false;
+    if !is_focused {
+        if phys_s0 < -1.0 && has_neighbor_neg {
+            phys_s0 = 0.0;
+            clipped = true;
+        }
+        if phys_s1 > viewport + 1.0 && has_neighbor_pos {
+            phys_s1 = viewport;
+            clipped = true;
+        }
+    }
+    let phys_w = phys_s1 - phys_s0;
+    if (clipped && phys_w < MIN_SEAM_PEEK_PX) || phys_w < 1.0 {
+        return None;
+    }
+    Some((phys_s0, phys_w))
 }
 
 fn has_adjacent_monitor(
@@ -457,25 +523,28 @@ fn layout_niri_container(
             let s0 = col_start[i] - target_scroll;
             let s1 = col_end[i] - target_scroll;
 
-            let mut visible = s1 > 1.0 && s0 < viewport - 1.0;
-            if visible
-                && i != mru_idx
-                && ((s0 < -1.0 && has_neighbor_neg) || (s1 > viewport + 1.0 && has_neighbor_pos))
-            {
-                visible = false;
-            }
+            let clipped = clip_niri_column_for_seam(
+                s0,
+                s1,
+                viewport,
+                i == mru_idx,
+                has_neighbor_neg,
+                has_neighbor_pos,
+            );
+            let (phys_s0, phys_w) = clipped.unwrap_or((s0, col_w[i]));
+            let visible = clipped.is_some();
 
             let (child_point, child_w, child_h, child_virtual) = match orientation {
                 Orientation::Horizontal => (
-                    Point::new(origin.x + s0, origin.y),
-                    col_w[i].max(1.0),
+                    Point::new(origin.x + phys_s0, origin.y),
+                    phys_w.max(1.0),
                     height.max(1.0),
                     Rect::new(origin.x + col_start[i], origin.y, col_w[i], height),
                 ),
                 Orientation::Vertical => (
-                    Point::new(origin.x, origin.y + s0),
+                    Point::new(origin.x, origin.y + phys_s0),
                     width.max(1.0),
-                    col_w[i].max(1.0),
+                    phys_w.max(1.0),
                     Rect::new(origin.x, origin.y + col_start[i], width, col_w[i]),
                 ),
             };
@@ -539,25 +608,28 @@ fn layout_niri_container(
         let s0 = col_start[i] - target_scroll;
         let s1 = col_end[i] - target_scroll;
 
-        let mut visible = s1 > 1.0 && s0 < viewport - 1.0;
-        if visible
-            && i != mru_idx
-            && ((s0 < -1.0 && has_neighbor_neg) || (s1 > viewport + 1.0 && has_neighbor_pos))
-        {
-            visible = false;
-        }
+        let clipped = clip_niri_column_for_seam(
+            s0,
+            s1,
+            viewport,
+            i == mru_idx,
+            has_neighbor_neg,
+            has_neighbor_pos,
+        );
+        let (phys_s0, phys_w) = clipped.unwrap_or((s0, col_w[i]));
+        let visible = clipped.is_some();
 
         let (child_point, child_w, child_h, child_virtual) = match orientation {
             Orientation::Horizontal => (
-                Point::new(origin.x + s0, origin.y),
-                col_w[i].max(1.0),
+                Point::new(origin.x + phys_s0, origin.y),
+                phys_w.max(1.0),
                 height.max(1.0),
                 Rect::new(origin.x + col_start[i], origin.y, col_w[i], height),
             ),
             Orientation::Vertical => (
-                Point::new(origin.x, origin.y + s0),
+                Point::new(origin.x, origin.y + phys_s0),
                 width.max(1.0),
-                col_w[i].max(1.0),
+                phys_w.max(1.0),
                 Rect::new(origin.x, origin.y + col_start[i], width, col_w[i]),
             ),
         };
@@ -861,17 +933,25 @@ fn layout_floating_window(
                 };
                 let raw_x = target_monitor.visible_rect.x + rel_x * target_monitor.visible_rect.width;
                 let raw_y = target_monitor.visible_rect.y + rel_y * target_monitor.visible_rect.height;
+                let proj_w = cur_rect
+                    .width
+                    .min(target_monitor.visible_rect.width)
+                    .max(1.0);
+                let proj_h = cur_rect
+                    .height
+                    .min(target_monitor.visible_rect.height)
+                    .max(1.0);
                 let clamped_x = raw_x.clamp(
                     target_monitor.visible_rect.min_x(),
-                    (target_monitor.visible_rect.max_x() - cur_rect.width)
+                    (target_monitor.visible_rect.max_x() - proj_w)
                         .max(target_monitor.visible_rect.min_x()),
                 );
                 let clamped_y = raw_y.clamp(
                     target_monitor.visible_rect.min_y(),
-                    (target_monitor.visible_rect.max_y() - cur_rect.height)
+                    (target_monitor.visible_rect.max_y() - proj_h)
                         .max(target_monitor.visible_rect.min_y()),
                 );
-                Rect::new(clamped_x, clamped_y, cur_rect.width, cur_rect.height)
+                Rect::new(clamped_x, clamped_y, proj_w, proj_h)
             } else {
                 cur_rect
             };

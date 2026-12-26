@@ -849,18 +849,61 @@ impl WmState {
     }
 
     pub fn update_window_metadata(&mut self, window_id: WindowId, title: Option<String>, rect: Option<Rect>, minimized: Option<bool>) {
-        let Some(w) = self.windows.get_mut(&window_id) else {
+        if !self.windows.contains_key(&window_id) {
             return;
-        };
+        }
         if let Some(t) = title {
-            w.title = t;
+            if let Some(w) = self.windows.get_mut(&window_id) {
+                w.title = t;
+            }
         }
         if let Some(r) = rect {
-            if matches!(w.placement, WindowPlacement::Floating) {
-                w.floating_rect = Some(r);
+            let floating_old_ws = self.windows.get_mut(&window_id).and_then(|w| {
+                if matches!(w.placement, WindowPlacement::Floating) {
+                    w.floating_rect = Some(r);
+                    Some(w.workspace.clone())
+                } else {
+                    None
+                }
+            });
+            if let Some(old_ws) = floating_old_ws {
+                let old_mon_id = self.workspaces.get(&old_ws).map(|ws| ws.monitor_id);
+                let center = r.center();
+                let target = self
+                    .monitors
+                    .iter()
+                    .find(|m| m.info.rect.contains(center))
+                    .map(|m| (m.info.id, m.visible_workspace.clone()));
+                if let Some((target_mon_id, target_ws)) = target {
+                    if Some(target_mon_id) != old_mon_id && target_ws != old_ws {
+                        if let Some(ws) = self.workspaces.get_mut(&old_ws) {
+                            ws.floating_windows.retain(|&id| id != window_id);
+                            if ws.mru_window == Some(window_id) {
+                                ws.mru_window = None;
+                            }
+                        }
+                        self.ensure_workspace(&target_ws, Some(target_mon_id));
+                        if let Some(ws) = self.workspaces.get_mut(&target_ws) {
+                            if !ws.floating_windows.contains(&window_id) {
+                                ws.floating_windows.push(window_id);
+                            }
+                        }
+                        if let Some(w) = self.windows.get_mut(&window_id) {
+                            w.workspace = target_ws.clone();
+                        }
+                        if self.focus.window_id == Some(window_id) {
+                            self.focus.workspace = target_ws;
+                            self.focus.monitor_id = target_mon_id;
+                        }
+                        self.mark_window_mru(window_id);
+                    }
+                }
             }
         }
         if let Some(is_min) = minimized {
+            let Some(w) = self.windows.get_mut(&window_id) else {
+                return;
+            };
             let current_placement = w.placement;
             let ws_name = w.workspace.clone();
             match (is_min, current_placement) {

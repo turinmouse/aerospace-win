@@ -2155,7 +2155,13 @@ fn exec_layout(
                     None,
                     None,
                 );
-                state.windows.get_mut(&wid).unwrap().placement = WindowPlacement::Tiled(root_cid);
+                if let Some(w_mut) = state.windows.get_mut(&wid) {
+                    w_mut.placement = WindowPlacement::Tiled(root_cid);
+                    w_mut.last_applied_physical_rect = None;
+                    w_mut.last_applied_virtual_rect = None;
+                    w_mut.is_hidden = false;
+                }
+                state.mark_window_mru(wid);
             }
             CommandOutput::ok()
         }
