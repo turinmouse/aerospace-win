@@ -358,12 +358,29 @@ unsafe fn is_uipi_blocked_process(pid: u32) -> bool {
 }
 
 type DwmInsets = (i32, i32, i32, i32);
-type InsetsCache = HashMap<(isize, u32), DwmInsets>;
+type InsetsCache = HashMap<(isize, u32, bool), DwmInsets>;
 
 static DWM_INSETS_CACHE: OnceLock<Mutex<InsetsCache>> = OnceLock::new();
 
 fn insets_cache() -> &'static Mutex<InsetsCache> {
     DWM_INSETS_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Applies cached DWM shadow border insets `(left, top, right, bottom)` to a live `GetWindowRect`
+/// `RECT` to obtain the visible extended frame rect without waiting on DWM compositor lag.
+pub fn apply_dwm_insets(raw: RECT, insets: (i32, i32, i32, i32)) -> Option<Rect> {
+    let (bl, bt, br, bb) = insets;
+    let left = raw.left as f64 + bl as f64;
+    let top = raw.top as f64 + bt as f64;
+    let right = raw.right as f64 - br as f64;
+    let bottom = raw.bottom as f64 - bb as f64;
+    let width = right - left;
+    let height = bottom - top;
+    if width >= 1.0 && height >= 1.0 {
+        Some(Rect::new(left, top, width, height))
+    } else {
+        None
+    }
 }
 
 /// Validates that `raw` (`GetWindowRect`) and `ext` (`DWMWA_EXTENDED_FRAME_BOUNDS`) belong to the
@@ -384,8 +401,70 @@ pub fn validate_dwm_insets(raw: RECT, ext: RECT) -> Option<(i32, i32, i32, i32)>
     Some((left, top, right, bottom))
 }
 
+/// Returns the live visible bounds of `hwnd` by combining `GetWindowRect` with cached DWM shadow
+/// insets keyed by `(HWND, DPI, is_zoomed)`. When `refresh_insets` is false and the cache hits,
+/// `DwmGetWindowAttribute` is skipped so mid-move updates never lag behind the DWM compositor.
+pub(crate) unsafe fn try_get_live_visible_bounds(
+    hwnd: HWND,
+    refresh_insets: bool,
+) -> Option<Rect> {
+    let mut raw = RECT::default();
+    if GetWindowRect(hwnd, &mut raw).is_err() {
+        return try_get_dwm_extended_frame_bounds(hwnd);
+    }
+
+    let key = (
+        hwnd.0 as isize,
+        GetDpiForWindow(hwnd),
+        IsZoomed(hwnd).as_bool(),
+    );
+    let cached = insets_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&key).copied());
+
+    if !refresh_insets {
+        if let Some(insets) = cached {
+            return apply_dwm_insets(raw, insets);
+        }
+    }
+
+    let mut ext = RECT::default();
+    let got_ext = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &mut ext as *mut RECT as *mut c_void,
+        size_of::<RECT>() as u32,
+    )
+    .is_ok();
+
+    if got_ext {
+        if let Some(insets) = validate_dwm_insets(raw, ext) {
+            if let Ok(mut cache) = insets_cache().lock() {
+                if cache.len() > 256 {
+                    cache.clear();
+                }
+                cache.insert(key, insets);
+            }
+            return apply_dwm_insets(raw, insets);
+        }
+    }
+
+    if let Some(insets) = cached {
+        return apply_dwm_insets(raw, insets);
+    }
+
+    if got_ext {
+        let r = rect_from_win32(ext);
+        if r.width >= 1.0 && r.height >= 1.0 {
+            return Some(r);
+        }
+    }
+    apply_dwm_insets(raw, (0, 0, 0, 0))
+}
+
 /// Computes invisible DWM shadow border margins `(left, top, right, bottom)` so `SetWindowPos`
-/// places the visible frame flush against the exact AeroSpace layout rect. Uses a per-`(HWND, DPI)`
+/// places the visible frame flush against the exact AeroSpace layout rect. Uses a per-`(HWND, DPI, is_zoomed)`
 /// cache whenever `DWMWA_EXTENDED_FRAME_BOUNDS` lags behind a recent async move.
 pub(crate) unsafe fn dwm_border_insets_for_hwnd(hwnd: HWND) -> (i32, i32, i32, i32) {
     dwm_border_insets(hwnd)
@@ -393,7 +472,8 @@ pub(crate) unsafe fn dwm_border_insets_for_hwnd(hwnd: HWND) -> (i32, i32, i32, i
 
 unsafe fn dwm_border_insets(hwnd: HWND) -> (i32, i32, i32, i32) {
     let dpi = GetDpiForWindow(hwnd);
-    let key = (hwnd.0 as isize, dpi);
+    let is_zoomed = IsZoomed(hwnd).as_bool();
+    let key = (hwnd.0 as isize, dpi, is_zoomed);
     let mut raw = RECT::default();
     let mut ext = RECT::default();
     if GetWindowRect(hwnd, &mut raw).is_ok()

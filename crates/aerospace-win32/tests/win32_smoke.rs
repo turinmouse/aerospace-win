@@ -9,7 +9,8 @@ use aerospace_win32::monitors::enumerate_monitors;
 use aerospace_win32::scroll_animator::{compute_clipped_thumbnail_rects, niri_ease_out};
 use aerospace_win32::tray::render_text_icon_bgra;
 use aerospace_win32::windows_api::{
-    are_bounds_capturable, enumerate_windows, should_float_window, validate_dwm_insets,
+    apply_dwm_insets, are_bounds_capturable, enumerate_windows, should_float_window,
+    validate_dwm_insets,
 };
 use std::collections::HashSet;
 use windows::Win32::Foundation::RECT;
@@ -291,4 +292,70 @@ fn legacy_uncapturable_and_uipi_windows_default_to_floating() {
         ),
         None
     );
+}
+
+#[test]
+fn apply_dwm_insets_tracks_live_moves_and_rejects_degenerate_bounds() {
+    // 1. Exact parity with DWMWA_EXTENDED_FRAME_BOUNDS when stationary.
+    let raw_stationary = RECT {
+        left: -9,
+        top: 48,
+        right: 1925,
+        bottom: 2170,
+    };
+    let ext_stationary = RECT {
+        left: 0,
+        top: 48,
+        right: 1916,
+        bottom: 2161,
+    };
+    let insets = validate_dwm_insets(raw_stationary, ext_stationary)
+        .expect("stationary frame should produce valid insets");
+    assert_eq!(insets, (9, 0, 9, 9));
+    assert_eq!(
+        apply_dwm_insets(raw_stationary, insets),
+        Some(Rect::new(0.0, 48.0, 1916.0, 2113.0))
+    );
+
+    // 2. Immediate tracking when `raw` moves (+420, +135) while `ext` still lags at old position.
+    let raw_moved = RECT {
+        left: raw_stationary.left + 420,
+        top: raw_stationary.top + 135,
+        right: raw_stationary.right + 420,
+        bottom: raw_stationary.bottom + 135,
+    };
+    assert_eq!(validate_dwm_insets(raw_moved, ext_stationary), None);
+    assert_eq!(
+        apply_dwm_insets(raw_moved, insets),
+        Some(Rect::new(420.0, 183.0, 1916.0, 2113.0))
+    );
+
+    // 3. Negative multi-monitor coordinates (monitor to the left/above primary).
+    let raw_neg = RECT {
+        left: -1929,
+        top: -1080,
+        right: 9,
+        bottom: 9,
+    };
+    assert_eq!(
+        apply_dwm_insets(raw_neg, (9, 0, 9, 9)),
+        Some(Rect::new(-1920.0, -1080.0, 1920.0, 1080.0))
+    );
+
+    // 4. Reject degenerate dimensions (width < 1 or height < 1).
+    let raw_zero_width = RECT {
+        left: 100,
+        top: 100,
+        right: 118,
+        bottom: 500,
+    };
+    assert_eq!(apply_dwm_insets(raw_zero_width, (9, 0, 9, 9)), None);
+
+    let raw_neg_height = RECT {
+        left: 100,
+        top: 100,
+        right: 500,
+        bottom: 105,
+    };
+    assert_eq!(apply_dwm_insets(raw_neg_height, (9, 0, 9, 9)), None);
 }

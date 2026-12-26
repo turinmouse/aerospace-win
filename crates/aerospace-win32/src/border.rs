@@ -1,6 +1,9 @@
-use crate::windows_api::{hwnd_from_id, offscreen_park_x, try_get_dwm_extended_frame_bounds};
+use crate::windows_api::{
+    hwnd_from_id, id_from_hwnd, offscreen_park_x, try_get_live_visible_bounds,
+};
 use aerospace_core::config::FocusedBorderConfig;
 use aerospace_core::model::{Rect, WindowId};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -23,16 +26,19 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindow,
     GetWindowLongW, IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW, RegisterClassW,
-    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, GWL_EXSTYLE,
-    GWL_STYLE, GW_HWNDPREV, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MSG,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-    WS_THICKFRAME,
+    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GWL_EXSTYLE,
+    GWL_STYLE, GW_HWNDPREV, HWND_MESSAGE,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MSG, OBJID_WINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
 
 const WM_SYNC_BORDERS: u32 = WM_APP + 101;
@@ -267,6 +273,26 @@ impl Drop for BorderController {
     }
 }
 
+fn rgb_to_colorref(rgb: u32) -> u32 {
+    let r = (rgb >> 16) & 0xFF;
+    let g = (rgb >> 8) & 0xFF;
+    let b = rgb & 0xFF;
+    (b << 16) | (g << 8) | r
+}
+
+unsafe fn set_native_border_color(hwnd: HWND, rgb: u32) {
+    if !IsWindow(hwnd).as_bool() {
+        return;
+    }
+    let colorref = rgb_to_colorref(rgb);
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_BORDER_COLOR,
+        &colorref as *const u32 as *const c_void,
+        size_of::<u32>() as u32,
+    );
+}
+
 pub fn restore_window_border_color(window_id: WindowId) {
     let hwnd = hwnd_from_id(window_id);
     unsafe {
@@ -360,6 +386,7 @@ struct BorderOverlay {
     color: u32,
     stroke_px: u32,
     radius_px: u32,
+    square_corners: Option<bool>,
     surface: Option<BorderSurface>,
 }
 
@@ -405,6 +432,7 @@ impl BorderOverlay {
             color: 0,
             stroke_px: 0,
             radius_px: 0,
+            square_corners: None,
             surface: None,
         })
     }
@@ -431,6 +459,199 @@ unsafe extern "system" fn border_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+struct BorderThreadState {
+    shared: Arc<BorderShared>,
+    class_name: windows::core::PCWSTR,
+    wake_hwnd: HWND,
+    overlays: HashMap<WindowId, BorderOverlay>,
+    movesize_active: HashSet<WindowId>,
+    snapshot: BorderSnapshot,
+    timer_active: bool,
+}
+
+impl BorderThreadState {
+    unsafe fn sync_now(&mut self) -> bool {
+        let snapshot = {
+            let Ok(g) = self.shared.state.lock() else {
+                return false;
+            };
+            if g.shutdown {
+                return true;
+            }
+            g.clone()
+        };
+
+        let (any_visible, anim_hwnds) = sync_overlays(
+            self.class_name,
+            &mut self.overlays,
+            &mut self.movesize_active,
+            &snapshot,
+        );
+
+        let want_timer = any_visible && snapshot.anim_mode == AnimBorderMode::Idle;
+        if want_timer && !self.timer_active {
+            SetTimer(self.wake_hwnd, POLL_TIMER_ID, POLL_INTERVAL_MS, None);
+            self.timer_active = true;
+        } else if !want_timer && self.timer_active {
+            let _ = KillTimer(self.wake_hwnd, POLL_TIMER_ID);
+            self.timer_active = false;
+        }
+
+        if let Ok(mut g) = self.shared.state.lock() {
+            if snapshot.anim_mode != AnimBorderMode::Idle {
+                g.anim_border_hwnds = anim_hwnds;
+            }
+            if g.applied_gen < snapshot.requested_gen {
+                g.applied_gen = snapshot.requested_gen;
+                self.shared.cv.notify_all();
+            }
+        }
+        self.snapshot = snapshot;
+        false
+    }
+}
+
+thread_local! {
+    static BORDER_THREAD_STATE: RefCell<Option<BorderThreadState>> = const { RefCell::new(None) };
+}
+
+unsafe extern "system" fn border_location_change_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if hwnd.0.is_null() || id_object != OBJID_WINDOW.0 || id_child != 0 {
+        return;
+    }
+    let wid = id_from_hwnd(hwnd);
+
+    BORDER_THREAD_STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+
+        let has_pending_sync = state
+            .shared
+            .state
+            .lock()
+            .map(|g| g.requested_gen > g.applied_gen)
+            .unwrap_or(false);
+
+        if has_pending_sync {
+            let _ = state.sync_now();
+            return;
+        }
+
+        if !state.snapshot.wm_enabled
+            || !state.snapshot.config.enabled
+            || state.snapshot.anim_mode != AnimBorderMode::Idle
+        {
+            return;
+        }
+        if state.snapshot.hidden_or_parked.contains(&wid)
+            || state.movesize_active.contains(&wid)
+            || !state.snapshot.managed.contains(&wid)
+        {
+            return;
+        }
+
+        let park_x = offscreen_park_x();
+        let res = sync_single_overlay(
+            state.class_name,
+            &mut state.overlays,
+            &state.movesize_active,
+            &state.snapshot,
+            wid,
+            park_x,
+            false,
+            true,
+        );
+        if res.visible && !state.timer_active {
+            SetTimer(state.wake_hwnd, POLL_TIMER_ID, POLL_INTERVAL_MS, None);
+            state.timer_active = true;
+        }
+    });
+}
+
+unsafe extern "system" fn border_movesize_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if hwnd.0.is_null() || id_object != OBJID_WINDOW.0 || id_child != 0 {
+        return;
+    }
+    let wid = id_from_hwnd(hwnd);
+
+    BORDER_THREAD_STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+
+        if event == EVENT_SYSTEM_MOVESIZESTART {
+            if !state.snapshot.wm_enabled
+                || !state.snapshot.config.enabled
+                || state.snapshot.anim_mode != AnimBorderMode::Idle
+                || !state.snapshot.managed.contains(&wid)
+                || state.snapshot.hidden_or_parked.contains(&wid)
+            {
+                return;
+            }
+            state.movesize_active.insert(wid);
+            if let Some(ov) = state.overlays.get_mut(&wid) {
+                ov.hide();
+            }
+            let color = if Some(wid) == state.snapshot.focused {
+                state.snapshot.config.color
+            } else {
+                state.snapshot.config.unfocused_color
+            };
+            set_native_border_color(hwnd, color);
+        } else if event == EVENT_SYSTEM_MOVESIZEEND {
+            let was_active = state.movesize_active.remove(&wid);
+            if was_active {
+                restore_window_border_color(wid);
+            }
+            if state.snapshot.wm_enabled
+                && state.snapshot.config.enabled
+                && state.snapshot.anim_mode == AnimBorderMode::Idle
+                && state.snapshot.managed.contains(&wid)
+                && !state.snapshot.hidden_or_parked.contains(&wid)
+            {
+                let park_x = offscreen_park_x();
+                let res = sync_single_overlay(
+                    state.class_name,
+                    &mut state.overlays,
+                    &state.movesize_active,
+                    &state.snapshot,
+                    wid,
+                    park_x,
+                    true,
+                    true,
+                );
+                if res.visible && !state.timer_active {
+                    SetTimer(state.wake_hwnd, POLL_TIMER_ID, POLL_INTERVAL_MS, None);
+                    state.timer_active = true;
+                }
+            }
+        }
+    });
 }
 
 fn border_thread_main(shared: Arc<BorderShared>) {
@@ -467,52 +688,56 @@ fn border_thread_main(shared: Arc<BorderShared>) {
             .wake_hwnd
             .store(wake_hwnd.0 as isize, Ordering::Release);
 
-        let mut overlays: HashMap<WindowId, BorderOverlay> = HashMap::new();
-        let mut timer_active = false;
+        BORDER_THREAD_STATE.with(|cell| {
+            *cell.borrow_mut() = Some(BorderThreadState {
+                shared: Arc::clone(&shared),
+                class_name,
+                wake_hwnd,
+                overlays: HashMap::new(),
+                movesize_active: HashSet::new(),
+                snapshot: BorderSnapshot::default(),
+                timer_active: false,
+            });
+        });
 
-        let sync_now = |overlays: &mut HashMap<WindowId, BorderOverlay>,
-                        timer_active: &mut bool| {
-            let snapshot = {
-                let Ok(g) = shared.state.lock() else {
-                    return false;
-                };
-                if g.shutdown {
-                    return true;
-                }
-                g.clone()
-            };
+        let location_hook = SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            None,
+            Some(border_location_change_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        let movesize_hook = SetWinEventHook(
+            EVENT_SYSTEM_MOVESIZESTART,
+            EVENT_SYSTEM_MOVESIZEEND,
+            None,
+            Some(border_movesize_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
 
-            let (any_visible, anim_hwnds) = sync_overlays(class_name, overlays, &snapshot);
-
-            let want_timer = any_visible && snapshot.anim_mode == AnimBorderMode::Idle;
-            if want_timer && !*timer_active {
-                SetTimer(wake_hwnd, POLL_TIMER_ID, POLL_INTERVAL_MS, None);
-                *timer_active = true;
-            } else if !want_timer && *timer_active {
-                let _ = KillTimer(wake_hwnd, POLL_TIMER_ID);
-                *timer_active = false;
-            }
-
-            if let Ok(mut g) = shared.state.lock() {
-                if snapshot.anim_mode != AnimBorderMode::Idle {
-                    g.anim_border_hwnds = anim_hwnds;
-                }
-                if g.applied_gen < snapshot.requested_gen {
-                    g.applied_gen = snapshot.requested_gen;
-                    shared.cv.notify_all();
-                }
-            }
-            false
-        };
-
-        let _ = sync_now(&mut overlays, &mut timer_active);
+        let _ = BORDER_THREAD_STATE.with(|cell| {
+            cell.try_borrow_mut()
+                .ok()
+                .and_then(|mut g| g.as_mut().map(|s| s.sync_now()))
+                .unwrap_or(false)
+        });
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             match msg.message {
                 WM_SHUTDOWN_BORDERS => break,
                 WM_SYNC_BORDERS | WM_TIMER => {
-                    if sync_now(&mut overlays, &mut timer_active) {
+                    let should_exit = BORDER_THREAD_STATE.with(|cell| {
+                        cell.try_borrow_mut()
+                            .ok()
+                            .and_then(|mut g| g.as_mut().map(|s| s.sync_now()))
+                            .unwrap_or(false)
+                    });
+                    if should_exit {
                         break;
                     }
                 }
@@ -523,24 +748,314 @@ fn border_thread_main(shared: Arc<BorderShared>) {
             }
         }
 
-        if timer_active {
-            let _ = KillTimer(wake_hwnd, POLL_TIMER_ID);
+        if !movesize_hook.is_invalid() {
+            let _ = UnhookWinEvent(movesize_hook);
         }
+        if !location_hook.is_invalid() {
+            let _ = UnhookWinEvent(location_hook);
+        }
+
+        let state = BORDER_THREAD_STATE.with(|cell| cell.borrow_mut().take());
         shared.wake_hwnd.store(0, Ordering::Release);
-        for (_, overlay) in overlays.drain() {
-            overlay.destroy();
+        if let Some(mut state) = state {
+            for wid in state.movesize_active.drain() {
+                restore_window_border_color(wid);
+            }
+            if state.timer_active {
+                let _ = KillTimer(state.wake_hwnd, POLL_TIMER_ID);
+            }
+            for (_, overlay) in state.overlays.drain() {
+                overlay.destroy();
+            }
+            let _ = DestroyWindow(state.wake_hwnd);
+        } else {
+            let _ = DestroyWindow(wake_hwnd);
         }
-        let _ = DestroyWindow(wake_hwnd);
+    }
+}
+
+struct SingleOverlayResult {
+    visible: bool,
+    anim_hwnd: Option<(isize, i32, i32)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn sync_single_overlay(
+    class_name: windows::core::PCWSTR,
+    overlays: &mut HashMap<WindowId, BorderOverlay>,
+    movesize_active: &HashSet<WindowId>,
+    snapshot: &BorderSnapshot,
+    wid: WindowId,
+    park_x: i32,
+    refresh_insets: bool,
+    hide_if_offscreen_parked: bool,
+) -> SingleOverlayResult {
+    let hidden = SingleOverlayResult {
+        visible: false,
+        anim_hwnd: None,
+    };
+
+    let in_anim = snapshot.anim_mode != AnimBorderMode::Idle;
+    let is_anim_moving = in_anim && snapshot.anim_moving.contains(&wid);
+
+    if in_anim && !is_anim_moving {
+        if let Some(ov) = overlays.get_mut(&wid) {
+            ov.hide();
+        }
+        return hidden;
+    }
+
+    if !is_anim_moving && (snapshot.hidden_or_parked.contains(&wid) || movesize_active.contains(&wid))
+    {
+        if let Some(ov) = overlays.get_mut(&wid) {
+            ov.hide();
+        }
+        return hidden;
+    }
+
+    let target = hwnd_from_id(wid);
+    if !IsWindow(target).as_bool()
+        || !IsWindowVisible(target).as_bool()
+        || IsIconic(target).as_bool()
+        || (refresh_insets && is_dwm_cloaked(target))
+    {
+        if let Some(ov) = overlays.get_mut(&wid) {
+            ov.hide();
+        }
+        return hidden;
+    }
+
+    let Some(ext) = try_get_live_visible_bounds(target, refresh_insets) else {
+        if let Some(ov) = overlays.get_mut(&wid) {
+            ov.hide();
+        }
+        return hidden;
+    };
+
+    let raw_x = ext.x.round() as i32;
+    let y = ext.y.round() as i32;
+    let w = ext.width.round() as i32;
+    let h = ext.height.round() as i32;
+    if w < 4 || h < 4 || (hide_if_offscreen_parked && raw_x >= park_x - 300) {
+        if let Some(ov) = overlays.get_mut(&wid) {
+            ov.hide();
+        }
+        return hidden;
+    }
+
+    let is_fs = !snapshot.config.show_in_fullscreen
+        && (snapshot.wm_fullscreen.contains(&wid) || is_hwnd_native_fullscreen(target, ext));
+    if is_fs {
+        if let Some(ov) = overlays.get_mut(&wid) {
+            ov.hide();
+        }
+        return hidden;
+    }
+
+    // During `ParkedForAnim`, park moving borders off-screen (still WS_VISIBLE) so their DWM
+    // thumbnails stay live at 120Hz without leaking behind ScrollAnimator's transparent gaps.
+    let x = if snapshot.anim_mode == AnimBorderMode::ParkedForAnim {
+        park_x
+    } else {
+        raw_x
+    };
+
+    let color = if Some(wid) == snapshot.focused {
+        snapshot.config.color
+    } else {
+        snapshot.config.unfocused_color
+    };
+
+    let dpi = GetDpiForWindow(target);
+    let scale = if dpi > 0 {
+        (dpi as f64 / 96.0).max(1.0)
+    } else {
+        1.0
+    };
+    let stroke_px = ((snapshot.config.width as f64) * scale)
+        .round()
+        .max(1.0) as u32;
+    let ov = match overlays.entry(wid) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let Some(created) = BorderOverlay::create(class_name) else {
+                return hidden;
+            };
+            e.insert(created)
+        }
+    };
+
+    let square_corners = if refresh_insets || ov.square_corners.is_none() {
+        let sq = window_prefers_square_corners(target);
+        ov.square_corners = Some(sq);
+        sq
+    } else {
+        ov.square_corners.unwrap_or(false)
+    };
+    let radius_px = if square_corners {
+        0
+    } else {
+        ((snapshot.config.radius as f64) * scale).round().max(0.0) as u32
+    };
+
+    let size_changed = ov.rect.2 != w || ov.rect.3 != h || ov.surface.is_none();
+    let pos_changed = ov.rect.0 != x || ov.rect.1 != y;
+    let style_changed =
+        ov.color != color || ov.stroke_px != stroke_px || ov.radius_px != radius_px;
+
+    let mut updated_pos_via_ulw = false;
+    if size_changed || style_changed {
+        if size_changed {
+            ov.surface = BorderSurface::new(w, h);
+        }
+        let Some(ref mut surf) = ov.surface else {
+            return hidden;
+        };
+        let prev_band = surf.painted_band;
+        let new_band = render_rounded_border_band(
+            surf.pixels_mut(),
+            w as usize,
+            h as usize,
+            color,
+            stroke_px,
+            radius_px,
+            prev_band,
+        );
+        surf.painted_band = new_band;
+
+        let pt_dst = POINT { x, y };
+        let pt_src = POINT { x: 0, y: 0 };
+        let size = SIZE { cx: w, cy: h };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = UpdateLayeredWindow(
+            ov.hwnd,
+            None,
+            Some(&pt_dst),
+            Some(&size),
+            surf.hdc,
+            Some(&pt_src),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+        ov.rect = (x, y, w, h);
+        ov.color = color;
+        ov.stroke_px = stroke_px;
+        ov.radius_px = radius_px;
+        updated_pos_via_ulw = true;
+    }
+
+    let actually_visible = IsWindowVisible(ov.hwnd).as_bool();
+    if snapshot.anim_mode == AnimBorderMode::ParkedForAnim {
+        if pos_changed && !updated_pos_via_ulw {
+            let _ = SetWindowPos(
+                ov.hwnd,
+                HWND(null_mut()),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_NOSENDCHANGING
+                    | SWP_NOREDRAW,
+            );
+            ov.rect = (x, y, w, h);
+        }
+        if !actually_visible {
+            let _ = ShowWindow(ov.hwnd, SW_SHOWNOACTIVATE);
+        }
+        ov.visible = true;
+        return SingleOverlayResult {
+            visible: true,
+            anim_hwnd: Some((ov.hwnd.0 as isize, w, h)),
+        };
+    }
+
+    let target_topmost = (GetWindowLongW(target, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+    let prev = GetWindow(target, GW_HWNDPREV).unwrap_or(HWND(null_mut()));
+    let z_ok = prev == ov.hwnd && ov.is_topmost == target_topmost;
+
+    if !actually_visible || !ov.visible || !z_ok || (pos_changed && !updated_pos_via_ulw) {
+        if ov.is_topmost != target_topmost {
+            let band_hwnd = if target_topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_NOTOPMOST
+            };
+            let _ = SetWindowPos(
+                ov.hwnd,
+                band_hwnd,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_NOREDRAW,
+            );
+            ov.is_topmost = target_topmost;
+        }
+
+        let mut flags = SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_SHOWWINDOW | SWP_NOREDRAW;
+        if updated_pos_via_ulw || !pos_changed {
+            flags |= SWP_NOMOVE | SWP_NOSIZE;
+        } else {
+            flags |= SWP_NOSIZE;
+        }
+
+        let insert_after = if prev == ov.hwnd {
+            flags |= SWP_NOZORDER;
+            HWND(null_mut())
+        } else if prev.0.is_null() {
+            if target_topmost {
+                HWND_TOPMOST
+            } else {
+                HWND_TOP
+            }
+        } else if !target_topmost
+            && (GetWindowLongW(prev, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0
+        {
+            HWND_TOP
+        } else {
+            prev
+        };
+
+        let _ = SetWindowPos(ov.hwnd, insert_after, x, y, w, h, flags);
+        if !IsWindowVisible(ov.hwnd).as_bool() {
+            let _ = ShowWindow(ov.hwnd, SW_SHOWNOACTIVATE);
+        }
+        ov.rect = (x, y, w, h);
+        ov.visible = true;
+    }
+
+    SingleOverlayResult {
+        visible: true,
+        anim_hwnd: is_anim_moving.then_some((ov.hwnd.0 as isize, w, h)),
     }
 }
 
 unsafe fn sync_overlays(
     class_name: windows::core::PCWSTR,
     overlays: &mut HashMap<WindowId, BorderOverlay>,
+    movesize_active: &mut HashSet<WindowId>,
     snapshot: &BorderSnapshot,
 ) -> (bool, HashMap<WindowId, (isize, i32, i32)>) {
     let mut anim_hwnds: HashMap<WindowId, (isize, i32, i32)> = HashMap::new();
     let active_set: HashSet<WindowId> = snapshot.managed.iter().copied().collect();
+    let stale_movesize: Vec<WindowId> = movesize_active
+        .iter()
+        .copied()
+        .filter(|wid| !active_set.contains(wid) || !IsWindow(hwnd_from_id(*wid)).as_bool())
+        .collect();
+    for wid in stale_movesize {
+        movesize_active.remove(&wid);
+        restore_window_border_color(wid);
+    }
     let stale: Vec<WindowId> = overlays
         .keys()
         .copied()
@@ -553,6 +1068,9 @@ unsafe fn sync_overlays(
     }
 
     if !snapshot.wm_enabled || !snapshot.config.enabled {
+        for wid in movesize_active.drain() {
+            restore_window_border_color(wid);
+        }
         for ov in overlays.values_mut() {
             ov.hide();
         }
@@ -563,239 +1081,20 @@ unsafe fn sync_overlays(
     let mut any_visible = false;
 
     for &wid in &snapshot.managed {
-        let in_anim = snapshot.anim_mode != AnimBorderMode::Idle;
-        let is_anim_moving = in_anim && snapshot.anim_moving.contains(&wid);
-
-        if in_anim && !is_anim_moving {
-            if let Some(ov) = overlays.get_mut(&wid) {
-                ov.hide();
-            }
-            continue;
+        let res = sync_single_overlay(
+            class_name,
+            overlays,
+            movesize_active,
+            snapshot,
+            wid,
+            park_x,
+            true,
+            false,
+        );
+        if let Some(anim) = res.anim_hwnd {
+            anim_hwnds.insert(wid, anim);
         }
-
-        if !is_anim_moving && snapshot.hidden_or_parked.contains(&wid) {
-            if let Some(ov) = overlays.get_mut(&wid) {
-                ov.hide();
-            }
-            continue;
-        }
-
-        let target = hwnd_from_id(wid);
-        if !IsWindow(target).as_bool()
-            || !IsWindowVisible(target).as_bool()
-            || IsIconic(target).as_bool()
-            || is_dwm_cloaked(target)
-        {
-            if let Some(ov) = overlays.get_mut(&wid) {
-                ov.hide();
-            }
-            continue;
-        }
-
-        let Some(ext) = try_get_dwm_extended_frame_bounds(target) else {
-            if let Some(ov) = overlays.get_mut(&wid) {
-                ov.hide();
-            }
-            continue;
-        };
-
-        let raw_x = ext.x.round() as i32;
-        let y = ext.y.round() as i32;
-        let w = ext.width.round() as i32;
-        let h = ext.height.round() as i32;
-        if w < 4 || h < 4 {
-            if let Some(ov) = overlays.get_mut(&wid) {
-                ov.hide();
-            }
-            continue;
-        }
-
-        let is_fs = !snapshot.config.show_in_fullscreen
-            && (snapshot.wm_fullscreen.contains(&wid) || is_hwnd_native_fullscreen(target, ext));
-        if is_fs {
-            if let Some(ov) = overlays.get_mut(&wid) {
-                ov.hide();
-            }
-            continue;
-        }
-
-        // During `ParkedForAnim`, park moving borders off-screen (still WS_VISIBLE) so their DWM
-        // thumbnails stay live at 120Hz without leaking behind ScrollAnimator's transparent gaps.
-        let x = if snapshot.anim_mode == AnimBorderMode::ParkedForAnim {
-            park_x
-        } else {
-            raw_x
-        };
-
-        let color = if Some(wid) == snapshot.focused {
-            snapshot.config.color
-        } else {
-            snapshot.config.unfocused_color
-        };
-
-        let dpi = GetDpiForWindow(target);
-        let scale = if dpi > 0 {
-            (dpi as f64 / 96.0).max(1.0)
-        } else {
-            1.0
-        };
-        let stroke_px = ((snapshot.config.width as f64) * scale)
-            .round()
-            .max(1.0) as u32;
-        let radius_px = if window_prefers_square_corners(target) {
-            0
-        } else {
-            ((snapshot.config.radius as f64) * scale).round().max(0.0) as u32
-        };
-
-        let ov = match overlays.entry(wid) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let Some(created) = BorderOverlay::create(class_name) else {
-                    continue;
-                };
-                e.insert(created)
-            }
-        };
-
-        let size_changed = ov.rect.2 != w || ov.rect.3 != h || ov.surface.is_none();
-        let pos_changed = ov.rect.0 != x || ov.rect.1 != y;
-        let style_changed =
-            ov.color != color || ov.stroke_px != stroke_px || ov.radius_px != radius_px;
-
-        let mut updated_pos_via_ulw = false;
-        if size_changed || style_changed {
-            if size_changed {
-                ov.surface = BorderSurface::new(w, h);
-            }
-            let Some(ref mut surf) = ov.surface else {
-                continue;
-            };
-            let prev_band = surf.painted_band;
-            let new_band = render_rounded_border_band(
-                surf.pixels_mut(),
-                w as usize,
-                h as usize,
-                color,
-                stroke_px,
-                radius_px,
-                prev_band,
-            );
-            surf.painted_band = new_band;
-
-            let pt_dst = POINT { x, y };
-            let pt_src = POINT { x: 0, y: 0 };
-            let size = SIZE { cx: w, cy: h };
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            let _ = UpdateLayeredWindow(
-                ov.hwnd,
-                None,
-                Some(&pt_dst),
-                Some(&size),
-                surf.hdc,
-                Some(&pt_src),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            );
-            ov.rect = (x, y, w, h);
-            ov.color = color;
-            ov.stroke_px = stroke_px;
-            ov.radius_px = radius_px;
-            updated_pos_via_ulw = true;
-        }
-
-        let actually_visible = IsWindowVisible(ov.hwnd).as_bool();
-        if snapshot.anim_mode == AnimBorderMode::ParkedForAnim {
-            if pos_changed && !updated_pos_via_ulw {
-                let _ = SetWindowPos(
-                    ov.hwnd,
-                    HWND(null_mut()),
-                    x,
-                    y,
-                    w,
-                    h,
-                    SWP_NOSIZE
-                        | SWP_NOZORDER
-                        | SWP_NOACTIVATE
-                        | SWP_NOSENDCHANGING
-                        | SWP_NOREDRAW,
-                );
-                ov.rect = (x, y, w, h);
-            }
-            if !actually_visible {
-                let _ = ShowWindow(ov.hwnd, SW_SHOWNOACTIVATE);
-            }
-            ov.visible = true;
-            anim_hwnds.insert(wid, (ov.hwnd.0 as isize, w, h));
-            any_visible = true;
-            continue;
-        }
-
-        let target_topmost = (GetWindowLongW(target, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
-        let prev = GetWindow(target, GW_HWNDPREV).unwrap_or(HWND(null_mut()));
-        let z_ok = prev == ov.hwnd && ov.is_topmost == target_topmost;
-
-        if !actually_visible || !ov.visible || !z_ok || (pos_changed && !updated_pos_via_ulw) {
-            if ov.is_topmost != target_topmost {
-                let band_hwnd = if target_topmost {
-                    HWND_TOPMOST
-                } else {
-                    HWND_NOTOPMOST
-                };
-                let _ = SetWindowPos(
-                    ov.hwnd,
-                    band_hwnd,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_NOREDRAW,
-                );
-                ov.is_topmost = target_topmost;
-            }
-
-            let mut flags = SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_SHOWWINDOW | SWP_NOREDRAW;
-            if updated_pos_via_ulw || !pos_changed {
-                flags |= SWP_NOMOVE | SWP_NOSIZE;
-            } else {
-                flags |= SWP_NOSIZE;
-            }
-
-            let insert_after = if prev == ov.hwnd {
-                flags |= SWP_NOZORDER;
-                HWND(null_mut())
-            } else if prev.0.is_null() {
-                if target_topmost {
-                    HWND_TOPMOST
-                } else {
-                    HWND_TOP
-                }
-            } else if !target_topmost
-                && (GetWindowLongW(prev, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0
-            {
-                HWND_TOP
-            } else {
-                prev
-            };
-
-            let _ = SetWindowPos(ov.hwnd, insert_after, x, y, w, h, flags);
-            if !IsWindowVisible(ov.hwnd).as_bool() {
-                let _ = ShowWindow(ov.hwnd, SW_SHOWNOACTIVATE);
-            }
-            ov.rect = (x, y, w, h);
-            ov.visible = true;
-        }
-
-        if is_anim_moving {
-            anim_hwnds.insert(wid, (ov.hwnd.0 as isize, w, h));
-        }
-        any_visible = true;
+        any_visible |= res.visible;
     }
 
     (any_visible, anim_hwnds)
