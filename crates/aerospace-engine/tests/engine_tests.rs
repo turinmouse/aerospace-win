@@ -1163,3 +1163,31 @@ fn restore_layout_rebuilds_workspaces_floating_and_visible_monitors() {
     let ws2_root = fresh.workspaces["2"].root_container;
     assert_eq!(fresh.containers[&ws2_root].layout, aerospace_core::model::Layout::Accordion);
 }
+
+#[test]
+fn switching_or_moving_to_unheld_workspace_stays_on_current_monitor() {
+    let parsed = parse_config("config-version = 2\npersistent-workspaces = ['1', '2', '8', '9']\n");
+    let mut state = WmState::new(parsed.config, None, two_monitors());
+
+    // Monitor 1 holds ws 1 (with window 1), Monitor 2 holds ws 2 (with window 2).
+    state.add_window(snap(1, "wt", "Mon1Win"), false);
+    assert_eq!(run(&mut state, "workspace 2").exit_code, 0);
+    state.add_window(snap(2, "chrome", "Mon2Win"), false);
+    state.set_focus("2".into(), Some(WindowId(2)));
+    assert_eq!(state.focus.monitor_id, 2);
+
+    // Move window 2 from ws 2 -> unheld ws 9 while on Monitor 2: ws 9 must stay on Monitor 2.
+    assert_eq!(run(&mut state, "move-node-to-workspace 9").exit_code, 0);
+    assert_eq!(state.workspaces["9"].monitor_id, 2);
+
+    // Switch to ws 9 (on Monitor 2), then switch 9 -> unheld empty ws 8: must stay on Monitor 2.
+    assert_eq!(run(&mut state, "workspace 9").exit_code, 0);
+    assert_eq!(state.focus.monitor_id, 2);
+    assert_eq!(run(&mut state, "workspace 8").exit_code, 0);
+    assert_eq!(state.focus.monitor_id, 2);
+    assert_eq!(state.workspaces["8"].monitor_id, 2);
+
+    // Switching to ws 1 (held by Monitor 1 with window 1) MUST jump to Monitor 1.
+    assert_eq!(run(&mut state, "workspace 1").exit_code, 0);
+    assert_eq!(state.focus.monitor_id, 1);
+}

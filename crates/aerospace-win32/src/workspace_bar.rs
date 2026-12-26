@@ -24,19 +24,25 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IsWindow,
-    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, ShowWindow,
-    TranslateMessage, UpdateLayeredWindow, HWND_MESSAGE, IDC_ARROW, MA_NOACTIVATE, MSG, SW_HIDE,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_SETCURSOR, WM_SETTINGCHANGE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindow,
+    IsWindow, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
+    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+    EVENT_SYSTEM_FOREGROUND, GW_HWNDPREV, HWND_MESSAGE, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE,
+    MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
+    ULW_ALPHA, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WM_SYNC_BAR: u32 = WM_APP + 201;
 const WM_SHUTDOWN_BAR: u32 = WM_APP + 202;
+const WM_ENSURE_ZORDER: u32 = WM_APP + 203;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const ZORDER_TIMER_ID: usize = 1;
+const ZORDER_INTERVAL_MS: u32 = 400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceChipState {
@@ -558,9 +564,53 @@ unsafe fn configure_bar_window_dwm(hwnd: HWND) {
     );
 }
 
+/// Returns true if `target_hwnd` currently sits above `bar_hwnd` in Z-order.
+unsafe fn is_window_above(target_hwnd: HWND, bar_hwnd: HWND) -> bool {
+    let mut cur = GetWindow(bar_hwnd, GW_HWNDPREV).unwrap_or_default();
+    let mut steps = 0;
+    while !cur.0.is_null() && steps < 128 {
+        steps += 1;
+        if cur == target_hwnd {
+            return true;
+        }
+        cur = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
+    }
+    false
+}
+
+/// Places `bar_hwnd` immediately above `tb_hwnd` in Z-order (staying below any fullscreen
+/// screenshot overlay or popup that sits above `tb_hwnd`). No-ops if already above `tb_hwnd`.
+unsafe fn ensure_bar_above_taskbar(bar_hwnd: HWND, tb_hwnd: HWND) {
+    if bar_hwnd.0.is_null()
+        || tb_hwnd.0.is_null()
+        || !IsWindow(bar_hwnd).as_bool()
+        || !IsWindow(tb_hwnd).as_bool()
+    {
+        return;
+    }
+    if !is_window_above(tb_hwnd, bar_hwnd) {
+        return;
+    }
+    let above_tb = GetWindow(tb_hwnd, GW_HWNDPREV).unwrap_or_default();
+    let insert_after = if above_tb.0.is_null() || above_tb == bar_hwnd {
+        HWND_TOPMOST
+    } else {
+        above_tb
+    };
+    let _ = SetWindowPos(
+        bar_hwnd,
+        insert_after,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOREDRAW,
+    );
+}
+
 struct BarWindowState {
     hwnd: HWND,
-    owner_hwnd: isize,
+    taskbar_hwnd: isize,
     x: i32,
     y: i32,
     w: i32,
@@ -576,6 +626,7 @@ struct BarThreadState {
     shared: Arc<BarShared>,
     action_tx: Sender<TrayAction>,
     windows: HashMap<usize, BarWindowState>,
+    fg_hook: HWINEVENTHOOK,
 }
 
 struct BarShared {
@@ -652,21 +703,14 @@ unsafe fn sync_bars(ts: &mut BarThreadState) {
             snap.config.offset_x,
         );
 
-        // Using the monitor's taskbar HWND as owner (on a WS_POPUP window) makes Win32 keep this
-        // bar atomically above the taskbar even when clicking the taskbar, without a polling timer.
-        // If explorer.exe restarted and the taskbar HWND changed, recreate the bar cleanly.
-        let needs_recreate = ts.windows.get(&mon.monitor_id).is_some_and(|bw| {
-            bw.hwnd.0.is_null() || !IsWindow(bw.hwnd).as_bool() || bw.owner_hwnd != tb_hwnd_raw
-        });
+        let needs_recreate = ts
+            .windows
+            .get(&mon.monitor_id)
+            .is_some_and(|bw| bw.hwnd.0.is_null() || !IsWindow(bw.hwnd).as_bool());
         if needs_recreate {
-            if let Some(old) = ts.windows.remove(&mon.monitor_id) {
-                if !old.hwnd.0.is_null() && IsWindow(old.hwnd).as_bool() {
-                    let _ = DestroyWindow(old.hwnd);
-                }
-            }
+            ts.windows.remove(&mon.monitor_id);
         }
 
-        let owner_hwnd = HWND(tb_hwnd_raw as *mut c_void);
         let bw = ts.windows.entry(mon.monitor_id).or_insert_with(|| {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             let hwnd = CreateWindowExW(
@@ -678,34 +722,18 @@ unsafe fn sync_bars(ts: &mut BarThreadState) {
                 y,
                 bar_w,
                 bar_h,
-                owner_hwnd,
+                HWND::default(),
                 None,
                 hinst,
                 None,
             )
-            .or_else(|_| {
-                CreateWindowExW(
-                    WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
-                    w!("AeroSpaceWorkspaceBar"),
-                    w!("AeroSpaceWorkspaceBar"),
-                    WS_POPUP,
-                    x,
-                    y,
-                    bar_w,
-                    bar_h,
-                    HWND::default(),
-                    None,
-                    hinst,
-                    None,
-                )
-            })
             .unwrap_or_default();
             if !hwnd.0.is_null() {
                 configure_bar_window_dwm(hwnd);
             }
             BarWindowState {
                 hwnd,
-                owner_hwnd: tb_hwnd_raw,
+                taskbar_hwnd: tb_hwnd_raw,
                 x,
                 y,
                 w: bar_w,
@@ -721,6 +749,7 @@ unsafe fn sync_bars(ts: &mut BarThreadState) {
         if bw.hwnd.0.is_null() || !IsWindow(bw.hwnd).as_bool() {
             continue;
         }
+        bw.taskbar_hwnd = tb_hwnd_raw;
         bw.x = x;
         bw.y = y;
         bw.w = bar_w;
@@ -744,6 +773,7 @@ unsafe fn sync_bars(ts: &mut BarThreadState) {
             let _ = ShowWindow(bw.hwnd, SW_SHOWNOACTIVATE);
             bw.visible = true;
         }
+        ensure_bar_above_taskbar(bw.hwnd, HWND(tb_hwnd_raw as *mut c_void));
     }
 
     ts.windows.retain(|mon_id, bw| {
@@ -754,6 +784,30 @@ unsafe fn sync_bars(ts: &mut BarThreadState) {
                 let _ = DestroyWindow(bw.hwnd);
             }
             false
+        }
+    });
+}
+
+unsafe fn ensure_all_bars_above_taskbars(ts: &mut BarThreadState) {
+    for bw in ts.windows.values() {
+        if bw.visible {
+            ensure_bar_above_taskbar(bw.hwnd, HWND(bw.taskbar_hwnd as *mut c_void));
+        }
+    }
+}
+
+unsafe extern "system" fn bar_fg_hook_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    BAR_STATE.with(|cell| {
+        if let Some(ref ts) = *cell.borrow() {
+            ts.shared.post_wake(WM_ENSURE_ZORDER);
         }
     });
 }
@@ -852,9 +906,20 @@ unsafe extern "system" fn bar_wnd_proc(
             });
             LRESULT(0)
         }
+        WM_ENSURE_ZORDER | WM_TIMER => {
+            BAR_STATE.with(|cell| {
+                if let Some(ref mut ts) = *cell.borrow_mut() {
+                    ensure_all_bars_above_taskbars(ts);
+                }
+            });
+            LRESULT(0)
+        }
         WM_SHUTDOWN_BAR => {
             BAR_STATE.with(|cell| {
                 if let Some(ts) = cell.borrow_mut().take() {
+                    if !ts.fg_hook.is_invalid() {
+                        let _ = UnhookWinEvent(ts.fg_hook);
+                    }
                     for bw in ts.windows.values() {
                         if !bw.hwnd.0.is_null() {
                             let _ = DestroyWindow(bw.hwnd);
@@ -862,6 +927,7 @@ unsafe extern "system" fn bar_wnd_proc(
                     }
                 }
             });
+            let _ = KillTimer(hwnd, ZORDER_TIMER_ID);
             let _ = DestroyWindow(hwnd);
             PostQuitMessage(0);
             LRESULT(0)
@@ -909,15 +975,27 @@ impl WorkspaceBarController {
             )
             .unwrap_or_default();
 
+            let fg_hook = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(bar_fg_hook_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+
             BAR_STATE.with(|cell| {
                 *cell.borrow_mut() = Some(BarThreadState {
                     shared: Arc::clone(&shared_bg),
                     action_tx,
                     windows: HashMap::new(),
+                    fg_hook,
                 });
             });
 
             shared_bg.wake_hwnd.store(wake.0 as isize, Ordering::Release);
+            let _ = SetTimer(wake, ZORDER_TIMER_ID, ZORDER_INTERVAL_MS, None);
             let _ = PostMessageW(wake, WM_SYNC_BAR, WPARAM(0), LPARAM(0));
 
             let mut msg = MSG::default();

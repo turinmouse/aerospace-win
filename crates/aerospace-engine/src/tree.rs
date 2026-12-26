@@ -401,6 +401,20 @@ impl WmState {
         name.to_string()
     }
 
+    /// Ensures `name` exists and, if it is not held by another monitor (neither force-assigned,
+    /// nor currently visible on a monitor, nor non-empty), binds it to `preferred_monitor`.
+    pub fn ensure_workspace_on_monitor(&mut self, name: &str, preferred_monitor: usize) {
+        self.ensure_workspace(name, Some(preferred_monitor));
+        let is_unheld = self.force_assigned_monitor_id(name).is_none()
+            && !self.is_workspace_visible(name)
+            && self.is_workspace_empty(name);
+        if is_unheld {
+            if let Some(ws) = self.workspaces.get_mut(name) {
+                ws.monitor_id = preferred_monitor;
+            }
+        }
+    }
+
     pub fn is_workspace_visible(&self, ws_name: &str) -> bool {
         self.monitors.iter().any(|m| m.visible_workspace == ws_name)
     }
@@ -601,7 +615,7 @@ impl WmState {
         let prev_ws = prev_focus.workspace.clone();
         let prev_mon = prev_focus.monitor_id;
 
-        self.ensure_workspace(&workspace, None);
+        self.ensure_workspace_on_monitor(&workspace, prev_mon);
         let mon_id = self.workspaces[&workspace].monitor_id;
         let _ = self.set_visible_workspace(mon_id, &workspace);
 

@@ -1199,11 +1199,15 @@ fn move_window_to_workspace_internal(
     dest_ws: &str,
     insert_index: Option<usize>,
 ) {
-    state.ensure_workspace(dest_ws, None);
     let Some(w) = state.windows.get(&wid).cloned() else {
         return;
     };
     let old_ws = w.workspace.clone();
+    if let Some(src_mon) = state.workspaces.get(&old_ws).map(|ws| ws.monitor_id) {
+        state.ensure_workspace_on_monitor(dest_ws, src_mon);
+    } else {
+        state.ensure_workspace(dest_ws, None);
+    }
     match w.placement {
         WindowPlacement::Tiled(old_cid) => {
             if let Some(c) = state.containers.get_mut(&old_cid) {

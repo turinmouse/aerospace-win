@@ -385,6 +385,7 @@ fn main() -> ExitCode {
     let mut subscribers: Vec<Subscriber> = Vec::new();
     let mut hidden_by_wm: HashSet<WindowId> = HashSet::new();
     let mut parked_niri: HashSet<WindowId> = HashSet::new();
+    let mut suppress_os_fg_until: Option<Instant> = None;
     let mut border = if !opts.no_manage_windows {
         Some(BorderController::start())
     } else {
@@ -539,7 +540,7 @@ fn main() -> ExitCode {
                 state.mouse_position = get_cursor_pos();
                 let _ = trigger_hotkey(&mut state, &ev.mode, &ev.binding_code);
                 update_hotkey_table(&state.config, &state.active_mode, state.enabled);
-                flush_effects(
+                if flush_effects(
                     &mut state,
                     &mut subscribers,
                     &mut hidden_by_wm,
@@ -550,12 +551,21 @@ fn main() -> ExitCode {
                     &mut mouse_lock,
                     &workspace_bar,
                     opts.no_manage_windows,
-                );
+                ) && state.focus.window_id.is_none()
+                {
+                    suppress_os_fg_until = Some(Instant::now() + Duration::from_millis(400));
+                }
                 state_may_have_changed = true;
             }
             DaemonMsg::WinEvent(ev) => {
-                handle_win_event(&mut state, ev, &hidden_by_wm, &mut parked_niri);
-                flush_effects(
+                handle_win_event(
+                    &mut state,
+                    ev,
+                    &hidden_by_wm,
+                    &mut parked_niri,
+                    suppress_os_fg_until,
+                );
+                if flush_effects(
                     &mut state,
                     &mut subscribers,
                     &mut hidden_by_wm,
@@ -566,7 +576,10 @@ fn main() -> ExitCode {
                     &mut mouse_lock,
                     &workspace_bar,
                     opts.no_manage_windows,
-                );
+                ) && state.focus.window_id.is_none()
+                {
+                    suppress_os_fg_until = Some(Instant::now() + Duration::from_millis(400));
+                }
                 state_may_have_changed = true;
             }
             DaemonMsg::Tray(act) => match act {
@@ -653,7 +666,7 @@ fn main() -> ExitCode {
                     state.set_focus(ws_name, None);
                     state.refresh_model();
                     apply_layout(&mut state);
-                    flush_effects(
+                    if flush_effects(
                         &mut state,
                         &mut subscribers,
                         &mut hidden_by_wm,
@@ -664,7 +677,10 @@ fn main() -> ExitCode {
                         &mut mouse_lock,
                         &workspace_bar,
                         opts.no_manage_windows,
-                    );
+                    ) && state.focus.window_id.is_none()
+                    {
+                        suppress_os_fg_until = Some(Instant::now() + Duration::from_millis(400));
+                    }
                     state_may_have_changed = true;
                 }
                 TrayAction::FocusWindow(wid) => {
@@ -724,7 +740,7 @@ fn main() -> ExitCode {
                     &tx,
                     opts.no_manage_windows,
                 );
-                flush_effects(
+                if flush_effects(
                     &mut state,
                     &mut subscribers,
                     &mut hidden_by_wm,
@@ -735,7 +751,10 @@ fn main() -> ExitCode {
                     &mut mouse_lock,
                     &workspace_bar,
                     opts.no_manage_windows,
-                );
+                ) && state.focus.window_id.is_none()
+                {
+                    suppress_os_fg_until = Some(Instant::now() + Duration::from_millis(400));
+                }
                 let _ = reply_tx.send(answer);
                 state_may_have_changed = true;
             }
@@ -844,6 +863,7 @@ fn handle_win_event(
     ev: WinEvent,
     hidden_by_wm: &HashSet<WindowId>,
     parked_niri: &mut HashSet<WindowId>,
+    suppress_os_fg_until: Option<Instant>,
 ) {
     match ev {
         WinEvent::Created(wid) | WinEvent::Shown(wid) => {
@@ -876,6 +896,33 @@ fn handle_win_event(
                 if (!w.is_hidden || parked_niri.contains(&wid)) && state.focus.window_id != Some(wid)
                 {
                     let ws = w.workspace.clone();
+                    if state.focus.window_id.is_none() {
+                        if suppress_os_fg_until.is_some_and(|until| Instant::now() < until) {
+                            tracing::debug!(
+                                "suppressing SW_HIDE fallback foreground -> {} (ws={}) while on empty ws={}",
+                                wid.0,
+                                ws,
+                                state.focus.workspace
+                            );
+                            return;
+                        }
+                        let w_mon_id = state.workspaces.get(&ws).map(|slot| slot.monitor_id);
+                        if w_mon_id != Some(state.focus.monitor_id) {
+                            let cursor = get_cursor_pos();
+                            let cursor_on_target_mon = w_mon_id
+                                .and_then(|mid| state.monitor_slot(mid))
+                                .is_some_and(|m| m.info.rect.contains(cursor));
+                            if !cursor_on_target_mon {
+                                tracing::debug!(
+                                    "ignoring OS foreground fallback to {} (ws={}) while on empty ws={}",
+                                    wid.0,
+                                    ws,
+                                    state.focus.workspace
+                                );
+                                return;
+                            }
+                        }
+                    }
                     let ws_changed = !state.is_workspace_visible(&ws);
                     tracing::debug!("os foreground changed -> {}", wid.0);
                     state.sync_os_focus(ws, wid);
@@ -1071,7 +1118,7 @@ fn flush_effects(
     mouse_lock: &mut Option<MouseLockController>,
     workspace_bar: &Option<WorkspaceBarController>,
     no_manage_windows: bool,
-) {
+) -> bool {
     if let Some(ref mut ml) = mouse_lock {
         let focused_mon_rect = state
             .monitor_slot(state.focus.monitor_id)
@@ -1269,10 +1316,11 @@ fn flush_effects(
         if !pending_parks.is_empty() {
             batch_park_windows_offscreen(&pending_parks);
         }
-        for wid in pending_hides {
-            hide_window(wid);
+        for wid in &pending_hides {
+            hide_window(*wid);
         }
     }
+    let hid_windows = !pending_hides.is_empty();
 
     if let Some(wid) = deferred_focus {
         if !no_manage_windows {
@@ -1401,15 +1449,21 @@ fn flush_effects(
             wb.sync(build_workspace_bar_snapshot(state));
         }
     }
+    hid_windows
 }
 
 fn build_workspace_bar_snapshot(state: &WmState) -> WorkspaceBarSnapshot {
     let mut ws_names: Vec<String> = state.workspaces.keys().cloned().collect();
     ws_names.sort_by(|a, b| compare_logical(a, b));
 
-    // Group active/occupied workspaces by monitor so multi-monitor setups show e.g. `1 3 | 2`.
-    let mut monitor_groups: Vec<Vec<String>> = Vec::with_capacity(state.monitors.len());
-    for mon in &state.monitors {
+    // Group active/occupied workspaces by monitor with the main monitor always first,
+    // followed by secondary monitors in left-to-right order (e.g. `<main> | <secondary>`).
+    let mut ordered_monitors: Vec<&aerospace_engine::tree::MonitorSlot> =
+        state.monitors.iter().collect();
+    ordered_monitors.sort_by_key(|m| (!m.info.is_main, m.info.id));
+
+    let mut monitor_groups: Vec<Vec<String>> = Vec::with_capacity(ordered_monitors.len());
+    for mon in &ordered_monitors {
         let group: Vec<String> = ws_names
             .iter()
             .filter(|name| {
