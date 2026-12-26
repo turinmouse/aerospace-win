@@ -319,6 +319,7 @@ fn shell_precedence_and_logical_sort_and_workspace_validation() {
 fn focused_border_config_defaults_and_validation() {
     let def = parse_config("config-version = 2");
     assert!(def.errors.is_empty());
+    assert!(!def.config.lock_mouse_to_monitor);
     assert!(def.config.focused_border.enabled);
     assert_eq!(def.config.focused_border.color, 0x7C8FA6);
     assert_eq!(def.config.focused_border.width, 3);

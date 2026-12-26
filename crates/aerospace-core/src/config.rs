@@ -310,6 +310,7 @@ pub struct Config {
     pub modes: IndexMap<String, Mode>,
     pub gaps: Gaps,
     pub focus_follows_mouse_enabled: bool,
+    pub lock_mouse_to_monitor: bool,
     pub focused_border: FocusedBorderConfig,
     pub cursor_trail: CursorTrailConfig,
     pub niri: NiriConfig,
@@ -341,6 +342,7 @@ impl Config {
             modes: IndexMap::new(),
             gaps: Gaps::default(),
             focus_follows_mouse_enabled: false,
+            lock_mouse_to_monitor: false,
             focused_border: FocusedBorderConfig::default(),
             cursor_trail: CursorTrailConfig::default(),
             niri: NiriConfig::default(),
@@ -509,6 +511,11 @@ pub fn parse_config_with_env(toml_str: &str, base_env: &IndexMap<String, String>
                     parse_config_shell_value(val, "on-focused-monitor-changed", true, &mut errors)
                 {
                     config.on_focused_monitor_changed = expr;
+                }
+            }
+            "lock-mouse-to-monitor" => {
+                if let Some(b) = expect_bool(val, key, &mut errors) {
+                    config.lock_mouse_to_monitor = b;
                 }
             }
             "enable-normalization-flatten-containers" => {

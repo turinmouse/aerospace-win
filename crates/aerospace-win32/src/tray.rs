@@ -23,9 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
     LoadIconW, PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
     TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, HICON, HMENU, ICONINFO, IDI_APPLICATION,
-    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, SPI_SETWORKAREA,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -472,12 +472,19 @@ unsafe extern "system" fn tray_wnd_proc(
         .unwrap_or(0);
     if taskbar_created != 0 && msg == taskbar_created {
         add_or_update_tray_icon(hwnd, true);
+        send_action(TrayAction::DisplayChanged);
         return LRESULT(0);
     }
 
     match msg {
         WM_DISPLAYCHANGE => {
             send_action(TrayAction::DisplayChanged);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if wparam.0 == SPI_SETWORKAREA.0 as usize {
+                send_action(TrayAction::DisplayChanged);
+            }
             LRESULT(0)
         }
         WM_UPDATE_TRAY => {

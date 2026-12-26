@@ -5,7 +5,7 @@ use aerospace_win32::cursor_trail::{
     render_kitty_quad_bgra, render_kitty_quad_into_u32, KittyCursorTrail,
 };
 use aerospace_win32::hotkeys::vk_to_keycode;
-use aerospace_win32::monitors::enumerate_monitors;
+use aerospace_win32::monitors::{enumerate_monitors, subtract_docked_bar};
 use aerospace_win32::scroll_animator::{compute_clipped_thumbnail_rects, niri_ease_out};
 use aerospace_win32::tray::render_text_icon_bgra;
 use aerospace_win32::windows_api::{
@@ -25,6 +25,29 @@ fn enumerates_real_windows_monitors_and_windows() {
 
     // Must not crash when enumerating live top-level windows on this Windows host.
     let _windows = enumerate_windows(&HashSet::new());
+}
+
+#[test]
+fn subtract_docked_bar_handles_external_top_taskbar_and_other_edges() {
+    let mon = Rect::new(2560.0, 0.0, 3840.0, 2160.0);
+    // Secondary top taskbar when rcWork has not been updated yet (rcWork == rcMonitor).
+    let top_bar = Rect::new(2560.0, 0.0, 3840.0, 48.0);
+    assert_eq!(
+        subtract_docked_bar(mon, mon, top_bar),
+        Rect::new(2560.0, 48.0, 3840.0, 2112.0)
+    );
+    // Already-accounted rcWork is unchanged.
+    let already = Rect::new(2560.0, 48.0, 3840.0, 2112.0);
+    assert_eq!(subtract_docked_bar(mon, already, top_bar), already);
+    // Bottom taskbar reduces height cleanly.
+    let bottom_bar = Rect::new(2560.0, 2112.0, 3840.0, 48.0);
+    assert_eq!(
+        subtract_docked_bar(mon, mon, bottom_bar),
+        Rect::new(2560.0, 0.0, 3840.0, 2112.0)
+    );
+    // Taskbar belonging to primary monitor does not affect external monitor.
+    let primary_bar = Rect::new(0.0, 0.0, 2560.0, 48.0);
+    assert_eq!(subtract_docked_bar(mon, mon, primary_bar), mon);
 }
 
 #[test]
@@ -358,4 +381,21 @@ fn apply_dwm_insets_tracks_live_moves_and_rejects_degenerate_bounds() {
         bottom: 105,
     };
     assert_eq!(apply_dwm_insets(raw_neg_height, (9, 0, 9, 9)), None);
+}
+
+#[test]
+fn mouse_lock_clamps_points_to_focused_monitor_bounds() {
+    use aerospace_win32::mouse_lock::clamp_point_to_bounds;
+
+    assert_eq!(clamp_point_to_bounds(1280, 800, 0, 0, 2560, 1600), None);
+    assert_eq!(clamp_point_to_bounds(2559, 1599, 0, 0, 2560, 1600), None);
+    assert_eq!(
+        clamp_point_to_bounds(2560, 800, 0, 0, 2560, 1600),
+        Some((2559, 800))
+    );
+    assert_eq!(
+        clamp_point_to_bounds(2500, 1080, 2560, 0, 6400, 2160),
+        Some((2560, 1080))
+    );
+    assert_eq!(clamp_point_to_bounds(100, 100, 0, 0, 0, 0), None);
 }

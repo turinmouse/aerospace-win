@@ -11,7 +11,7 @@ use aerospace_engine::commands::{
     execute_command, execute_shell, trigger_hotkey, CommandOutput, ExecContext, EXIT_FAIL, EXIT_OK,
 };
 use aerospace_engine::layout::apply_layout;
-use aerospace_engine::persistence::LayoutAutoSaver;
+use aerospace_engine::persistence::{deserialize_layout, restore_layout, LayoutAutoSaver};
 use aerospace_engine::tree::{PlatformEffect, WindowPlacement, WindowSnapshot, WmEvent, WmState};
 use aerospace_ipc::{
     default_pipe_name, ClientRequest, PipeListener, PipeStream, ServerAnswer,
@@ -21,6 +21,7 @@ use aerospace_win32::cursor_trail::CursorTrailController;
 use aerospace_win32::events::{start_win_event_thread, WinEvent};
 use aerospace_win32::hotkeys::{start_keyboard_hook_thread, update_hotkey_table, HotkeyEvent};
 use aerospace_win32::monitors::enumerate_monitors;
+use aerospace_win32::mouse_lock::MouseLockController;
 use aerospace_win32::scroll_animator::{ScrollAnimItem, ScrollAnimator};
 use aerospace_win32::system::{
     attach_parent_console, enable_per_monitor_dpi_awareness, execute_volume,
@@ -322,11 +323,31 @@ fn main() -> ExitCode {
     let mut state = WmState::new(loaded.config, config_path_str, monitors);
     state.mouse_position = get_cursor_pos();
 
+    let layout_save_path = if !opts.no_manage_windows {
+        layout_state_path()
+    } else {
+        None
+    };
+    let initial_saved_layout_json = layout_save_path
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok());
+
     // Initial window discovery.
     let tracked_hidden: HashSet<WindowId> = HashSet::new();
     let initial_windows = enumerate_windows(&tracked_hidden);
     for w in initial_windows {
         state.add_window(os_to_snapshot(w), true);
+    }
+    if let Some(ref json) = initial_saved_layout_json {
+        match deserialize_layout(json) {
+            Ok(saved) => {
+                let restored = restore_layout(&mut state, &saved);
+                tracing::info!("restored {restored} windows from saved layout state");
+            }
+            Err(e) => {
+                tracing::warn!("ignoring invalid saved layout state: {e}");
+            }
+        }
     }
     if let Some(fg) = get_foreground_window() {
         if let Some(w) = state.windows.get(&fg) {
@@ -375,6 +396,11 @@ fn main() -> ExitCode {
     } else {
         None
     };
+    let mut mouse_lock = if !opts.no_manage_windows {
+        Some(MouseLockController::new())
+    } else {
+        None
+    };
     flush_effects(
         &mut state,
         &mut subscribers,
@@ -383,6 +409,7 @@ fn main() -> ExitCode {
         &mut border,
         &cursor_trail,
         &scroll_animator,
+        &mut mouse_lock,
         opts.no_manage_windows,
     );
 
@@ -432,14 +459,8 @@ fn main() -> ExitCode {
         .and_then(|v| v.parse::<u64>().ok())
         .map(Duration::from_millis)
         .unwrap_or_else(|| Duration::from_secs(5));
-    let layout_save_path = if !opts.no_manage_windows {
-        layout_state_path()
-    } else {
-        None
-    };
-    let mut layout_saver = layout_save_path.as_ref().map(|path| {
-        let initial_saved = std::fs::read_to_string(path).ok();
-        let mut saver = LayoutAutoSaver::new(layout_save_idle, initial_saved);
+    let mut layout_saver = layout_save_path.as_ref().map(|_| {
+        let mut saver = LayoutAutoSaver::new(layout_save_idle, initial_saved_layout_json);
         saver.observe(&state, Instant::now());
         saver
     });
@@ -505,6 +526,7 @@ fn main() -> ExitCode {
                     &mut border,
                     &cursor_trail,
                     &scroll_animator,
+                    &mut mouse_lock,
                     opts.no_manage_windows,
                 );
                 state_may_have_changed = true;
@@ -519,6 +541,7 @@ fn main() -> ExitCode {
                     &mut border,
                     &cursor_trail,
                     &scroll_animator,
+                    &mut mouse_lock,
                     opts.no_manage_windows,
                 );
                 state_may_have_changed = true;
@@ -543,6 +566,7 @@ fn main() -> ExitCode {
                         &mut border,
                         &cursor_trail,
                         &scroll_animator,
+                        &mut mouse_lock,
                         opts.no_manage_windows,
                     );
                     state_may_have_changed = true;
@@ -565,6 +589,7 @@ fn main() -> ExitCode {
                         &mut border,
                         &cursor_trail,
                         &scroll_animator,
+                        &mut mouse_lock,
                         opts.no_manage_windows,
                     );
                     state_may_have_changed = true;
@@ -580,6 +605,7 @@ fn main() -> ExitCode {
                         &mut border,
                         &cursor_trail,
                         &scroll_animator,
+                        &mut mouse_lock,
                         opts.no_manage_windows,
                     );
                     if !opts.no_manage_windows && !parked_niri.is_empty() {
@@ -594,6 +620,7 @@ fn main() -> ExitCode {
                     state_may_have_changed = true;
                 }
                 TrayAction::SwitchWorkspace(ws_name) => {
+                    state.mouse_position = get_cursor_pos();
                     state.set_focus(ws_name, None);
                     state.refresh_model();
                     apply_layout(&mut state);
@@ -605,12 +632,14 @@ fn main() -> ExitCode {
                         &mut border,
                         &cursor_trail,
                         &scroll_animator,
+                        &mut mouse_lock,
                         opts.no_manage_windows,
                     );
                     state_may_have_changed = true;
                 }
                 TrayAction::FocusWindow(wid) => {
                     if let Some(w) = state.windows.get(&wid) {
+                        state.mouse_position = get_cursor_pos();
                         let ws_name = w.workspace.clone();
                         state.set_focus(ws_name, Some(wid));
                         state.refresh_model();
@@ -623,6 +652,7 @@ fn main() -> ExitCode {
                             &mut border,
                             &cursor_trail,
                             &scroll_animator,
+                            &mut mouse_lock,
                             opts.no_manage_windows,
                         );
                         state_may_have_changed = true;
@@ -647,6 +677,7 @@ fn main() -> ExitCode {
                     &mut border,
                     &cursor_trail,
                     &scroll_animator,
+                    &mut mouse_lock,
                     opts.no_manage_windows,
                 );
                 state_may_have_changed = true;
@@ -669,6 +700,7 @@ fn main() -> ExitCode {
                     &mut border,
                     &cursor_trail,
                     &scroll_animator,
+                    &mut mouse_lock,
                     opts.no_manage_windows,
                 );
                 let _ = reply_tx.send(answer);
@@ -718,6 +750,9 @@ fn main() -> ExitCode {
     }
     if let Some(ref sa) = scroll_animator {
         sa.shutdown();
+    }
+    if let Some(ref mut ml) = mouse_lock {
+        ml.shutdown();
     }
     if !opts.no_manage_windows {
         for wid in hidden_by_wm {
@@ -997,8 +1032,18 @@ fn flush_effects(
     border: &mut Option<BorderController>,
     cursor_trail: &Option<CursorTrailController>,
     scroll_animator: &Option<ScrollAnimator>,
+    mouse_lock: &mut Option<MouseLockController>,
     no_manage_windows: bool,
 ) {
+    if let Some(ref mut ml) = mouse_lock {
+        let focused_mon_rect = state
+            .monitor_slot(state.focus.monitor_id)
+            .map(|m| m.info.rect);
+        ml.sync(
+            state.enabled && state.config.lock_mouse_to_monitor,
+            focused_mon_rect,
+        );
+    }
     let effects = state.drain_effects();
     let mut tracked_changed = false;
     let mut failed_to_tile: Vec<WindowId> = Vec::new();

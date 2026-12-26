@@ -3,6 +3,7 @@ pub mod cursor_trail;
 pub mod events;
 pub mod hotkeys;
 pub mod monitors;
+pub mod mouse_lock;
 pub mod scroll_animator;
 pub mod system;
 pub mod tray;

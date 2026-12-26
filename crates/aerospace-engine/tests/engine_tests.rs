@@ -972,3 +972,194 @@ fn auto_save_with_initial_saved_matching_disk_does_not_rewrite() {
 
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
+
+#[test]
+fn minimized_while_hidden_on_inactive_workspace_clears_hidden_and_emits_show() {
+    let parsed = parse_config("config-version = 2\npersistent-workspaces = ['1', '2']\n");
+    let mut state = WmState::new(parsed.config, None, vec![two_monitors()[0].clone()]);
+
+    state.add_window(snap(1, "wt", "Terminal"), false);
+    assert_eq!(run(&mut state, "workspace 2").exit_code, 0);
+    state.add_window(snap(2, "chrome", "Browser"), false);
+    let mut floating = snap(3, "chrome", "Popup");
+    floating.is_floating_heuristic = true;
+    state.add_window(floating, false);
+    apply_layout(&mut state);
+
+    assert_eq!(run(&mut state, "workspace 1").exit_code, 0);
+    assert!(state.windows[&WindowId(2)].is_hidden);
+    assert!(state.windows[&WindowId(3)].is_hidden);
+    state.pending_effects.clear();
+
+    state.update_window_metadata(WindowId(2), None, None, Some(true));
+    state.update_window_metadata(WindowId(3), None, None, Some(true));
+    apply_layout(&mut state);
+
+    assert!(
+        !state.windows[&WindowId(2)].is_hidden,
+        "minimized tiled window must not stay SW_HIDE hidden off the taskbar"
+    );
+    assert!(
+        !state.windows[&WindowId(3)].is_hidden,
+        "minimized floating window must not stay SW_HIDE hidden off the taskbar"
+    );
+    assert!(
+        state
+            .pending_effects
+            .iter()
+            .any(|e| matches!(e, PlatformEffect::ShowWindow { window_id } if *window_id == WindowId(2))),
+        "must emit ShowWindow so Win32 restores taskbar visibility for minimized window 2"
+    );
+    assert!(
+        state
+            .pending_effects
+            .iter()
+            .any(|e| matches!(e, PlatformEffect::ShowWindow { window_id } if *window_id == WindowId(3))),
+        "must emit ShowWindow so Win32 restores taskbar visibility for minimized window 3"
+    );
+}
+
+#[test]
+fn cross_monitor_workspace_switch_and_move_centers_mouse_on_focused_window() {
+    let parsed = parse_config(
+        r#"
+        config-version = 2
+        persistent-workspaces = ['1', '2', '3']
+        on-focused-monitor-changed = ['move-mouse window-force-center', 'move-mouse monitor-lazy-center']
+        [workspace-to-monitor-force-assignment]
+        1 = 'main'
+        2 = 'secondary'
+        3 = 'secondary'
+        "#,
+    );
+    assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
+    let mut state = WmState::new(parsed.config, None, two_monitors());
+
+    state.add_window(snap(1, "wt", "Terminal"), false);
+    assert_eq!(run(&mut state, "workspace 2").exit_code, 0);
+    state.add_window(snap(2, "chrome", "Left"), false);
+    state.add_window(snap(3, "code", "Right"), false);
+    apply_layout(&mut state);
+
+    // Switch back to monitor 1 (ws 1), then switch to monitor 2 (ws 2) where Right window (id=3) is focused.
+    assert_eq!(run(&mut state, "workspace 1").exit_code, 0);
+    state.pending_effects.clear();
+    assert_eq!(run(&mut state, "workspace 2").exit_code, 0);
+
+    let last_move = state.pending_effects.iter().rev().find_map(|e| match e {
+        PlatformEffect::MoveMouse { to, .. } => Some(*to),
+        _ => None,
+    });
+    let win3_center = state.windows[&WindowId(3)]
+        .last_applied_physical_rect
+        .expect("window 3 rect")
+        .center();
+    assert_eq!(
+        last_move,
+        Some(win3_center),
+        "switching to populated workspace on another monitor must center cursor on focused window"
+    );
+
+    // Switching from monitor 1 to empty workspace 3 on monitor 2 falls back to monitor center.
+    assert_eq!(run(&mut state, "workspace 1").exit_code, 0);
+    state.pending_effects.clear();
+    assert_eq!(run(&mut state, "workspace 3").exit_code, 0);
+    let empty_move = state.pending_effects.iter().rev().find_map(|e| match e {
+        PlatformEffect::MoveMouse { to, .. } => Some(*to),
+        _ => None,
+    });
+    assert_eq!(
+        empty_move,
+        Some(two_monitors()[1].visible_rect.center()),
+        "switching to empty workspace on another monitor must fall back to monitor center"
+    );
+
+    // Moving focused workspace to the other monitor must fire on-focused-monitor-changed
+    // and center cursor on the window's NEW physical rect on the destination monitor.
+    let parsed2 = parse_config(
+        r#"
+        config-version = 2
+        persistent-workspaces = ['1', '2']
+        on-focused-monitor-changed = ['move-mouse window-force-center', 'move-mouse monitor-lazy-center']
+        "#,
+    );
+    let mut state2 = WmState::new(parsed2.config, None, two_monitors());
+    state2.add_window(snap(10, "wt", "Solo"), false);
+    apply_layout(&mut state2);
+    state2.pending_effects.clear();
+    assert_eq!(run(&mut state2, "move-workspace-to-monitor --wrap-around next").exit_code, 0);
+    let moved_pos = state2.pending_effects.iter().rev().find_map(|e| match e {
+        PlatformEffect::MoveMouse { to, .. } => Some(*to),
+        _ => None,
+    });
+    let win10_new_center = state2.windows[&WindowId(10)]
+        .last_applied_physical_rect
+        .expect("window 10 rect on monitor 2")
+        .center();
+    assert!(
+        two_monitors()[1].rect.contains(win10_new_center),
+        "window 10 must be laid out on monitor 2"
+    );
+    assert_eq!(
+        moved_pos,
+        Some(win10_new_center),
+        "move-workspace-to-monitor must move cursor to window's new center on destination monitor"
+    );
+}
+
+#[test]
+fn restore_layout_rebuilds_workspaces_floating_and_visible_monitors() {
+    use aerospace_engine::persistence::{deserialize_layout, restore_layout, serialize_layout};
+
+    let cfg = r#"
+        config-version = 2
+        persistent-workspaces = ['1', '2', '3']
+        [workspace-to-monitor-force-assignment]
+        1 = 'main'
+        2 = 'secondary'
+        3 = 'secondary'
+    "#;
+    let parsed = parse_config(cfg);
+    let mut orig = WmState::new(parsed.config.clone(), None, two_monitors());
+    orig.add_window(snap(101, "wt", "Terminal"), false);
+    assert_eq!(run(&mut orig, "workspace 2").exit_code, 0);
+    orig.add_window(snap(102, "chrome", "Browser"), false);
+    orig.set_focus("2".into(), Some(WindowId(102)));
+    assert_eq!(run(&mut orig, "layout h_accordion").exit_code, 0);
+    let mut fl = snap(103, "shottr", "Overlay");
+    fl.is_floating_heuristic = true;
+    fl.rect = Rect::new(2700.0, 200.0, 500.0, 400.0);
+    orig.add_window(fl, false);
+    apply_layout(&mut orig);
+
+    let json = serialize_layout(&orig).expect("serialize layout");
+
+    // Simulate daemon restart: fresh state discovers all live windows on default ws 1.
+    // Window 101 keeps exact HWND; window 102 gets a new HWND (999) with same bundle+title;
+    // window 103 keeps exact HWND; window 200 is a newly opened unmatched window.
+    let mut fresh = WmState::new(parsed.config, None, two_monitors());
+    fresh.add_window(snap(101, "wt", "Terminal"), true);
+    fresh.add_window(snap(999, "chrome", "Browser"), true);
+    fresh.add_window(snap(103, "shottr", "Overlay"), true);
+    fresh.add_window(snap(200, "notepad", "NewNote"), true);
+
+    let saved = deserialize_layout(&json).expect("deserialize layout");
+    let restored = restore_layout(&mut fresh, &saved);
+    apply_layout(&mut fresh);
+
+    assert_eq!(restored, 3);
+    assert_eq!(fresh.windows[&WindowId(101)].workspace, "1");
+    assert_eq!(fresh.windows[&WindowId(999)].workspace, "2");
+    assert_eq!(fresh.windows[&WindowId(103)].workspace, "2");
+    assert_eq!(fresh.windows[&WindowId(103)].placement, WindowPlacement::Floating);
+    assert_eq!(
+        fresh.windows[&WindowId(103)].floating_rect,
+        Some(Rect::new(2700.0, 200.0, 500.0, 400.0))
+    );
+    assert_eq!(fresh.windows[&WindowId(200)].workspace, "1");
+    assert_eq!(fresh.monitors[0].visible_workspace, "1");
+    assert_eq!(fresh.monitors[1].visible_workspace, "2");
+
+    let ws2_root = fresh.workspaces["2"].root_container;
+    assert_eq!(fresh.containers[&ws2_root].layout, aerospace_core::model::Layout::Accordion);
+}

@@ -26,7 +26,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, IsZoomed, PostMessageW, SetCursorPos, SetForegroundWindow, SetWindowPos,
     ShowWindow, ShowWindowAsync, ASFW_ANY, FLASHWINFO, FLASHW_STOP, GA_ROOT, GWL_EXSTYLE,
     GWL_STYLE, GW_OWNER, HWND_TOP, SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, WM_CLOSE,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, WM_CLOSE,
     WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
 };
 
@@ -781,7 +782,12 @@ pub fn show_window(window_id: WindowId) {
     unsafe {
         if IsWindow(hwnd).as_bool() {
             set_dwm_transitions_disabled(hwnd, true);
-            let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+            let cmd = if IsIconic(hwnd).as_bool() {
+                SW_SHOWMINNOACTIVE
+            } else {
+                SW_SHOWNOACTIVATE
+            };
+            let _ = ShowWindowAsync(hwnd, cmd);
             stop_window_flash(hwnd);
         }
     }
@@ -790,7 +796,7 @@ pub fn show_window(window_id: WindowId) {
 pub fn hide_window(window_id: WindowId) {
     let hwnd = hwnd_from_id(window_id);
     unsafe {
-        if IsWindow(hwnd).as_bool() {
+        if IsWindow(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
             set_dwm_transitions_disabled(hwnd, true);
             stop_window_flash(hwnd);
             let _ = ShowWindowAsync(hwnd, SW_HIDE);
@@ -900,8 +906,14 @@ pub fn get_cursor_pos() -> Point {
 }
 
 pub fn set_cursor_pos(point: Point) {
+    let tx = point.x.round() as i32;
+    let ty = point.y.round() as i32;
     unsafe {
-        let _ = SetCursorPos(point.x.round() as i32, point.y.round() as i32);
+        let _ = SetCursorPos(tx, ty);
+        let mut actual = POINT::default();
+        if GetCursorPos(&mut actual).is_ok() && (actual.x != tx || actual.y != ty) {
+            let _ = SetCursorPos(tx, ty);
+        }
     }
 }
 

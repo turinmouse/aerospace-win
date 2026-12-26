@@ -905,19 +905,34 @@ impl WmState {
                 return;
             };
             let current_placement = w.placement;
+            let was_hidden = w.is_hidden;
             let ws_name = w.workspace.clone();
             match (is_min, current_placement) {
                 (true, WindowPlacement::Tiled(cid)) => {
                     w.placement = WindowPlacement::Minimized(PrevPlacement::Tiled);
+                    if was_hidden {
+                        w.is_hidden = false;
+                    }
                     if let Some(c) = self.containers.get_mut(&cid) {
                         c.remove_child(TilingChild::Window(window_id));
+                    }
+                    if was_hidden {
+                        self.pending_effects
+                            .push(PlatformEffect::ShowWindow { window_id });
                     }
                     self.refresh_model();
                 }
                 (true, WindowPlacement::Floating) => {
                     w.placement = WindowPlacement::Minimized(PrevPlacement::Floating);
+                    if was_hidden {
+                        w.is_hidden = false;
+                    }
                     if let Some(ws) = self.workspaces.get_mut(&ws_name) {
                         ws.floating_windows.retain(|&id| id != window_id);
+                    }
+                    if was_hidden {
+                        self.pending_effects
+                            .push(PlatformEffect::ShowWindow { window_id });
                     }
                     self.refresh_model();
                 }

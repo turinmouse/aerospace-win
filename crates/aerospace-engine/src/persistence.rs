@@ -1,7 +1,7 @@
-use crate::tree::{ContainerId, TilingChild, WmState};
-use aerospace_core::model::{Layout, Orientation, Rect};
+use crate::tree::{ContainerId, ContainerParent, TilingChild, WindowPlacement, WmState};
+use aerospace_core::model::{Layout, Orientation, Rect, WindowId};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -72,6 +72,15 @@ impl SavedRect {
             width: rect.width.round() as i32,
             height: rect.height.round() as i32,
         }
+    }
+
+    pub fn to_rect(self) -> Rect {
+        Rect::new(
+            self.x as f64,
+            self.y as f64,
+            self.width as f64,
+            self.height as f64,
+        )
     }
 }
 
@@ -203,6 +212,292 @@ impl SavedLayout {
 
 pub fn serialize_layout(state: &WmState) -> Result<String, serde_json::Error> {
     serde_json::to_string_pretty(&SavedLayout::from_state(state))
+}
+
+pub fn deserialize_layout(json: &str) -> Result<SavedLayout, serde_json::Error> {
+    serde_json::from_str(json)
+}
+
+fn collect_saved_windows_in_container<'a>(
+    container: &'a SavedContainer,
+    out: &mut Vec<&'a SavedWindow>,
+) {
+    for child in &container.children {
+        match child {
+            SavedNode::Window(w) => out.push(w),
+            SavedNode::Container(sub) => collect_saved_windows_in_container(sub, out),
+        }
+    }
+}
+
+fn match_saved_windows(state: &WmState, saved: &SavedLayout) -> HashMap<usize, WindowId> {
+    let mut slots: Vec<&SavedWindow> = Vec::new();
+    for ws in &saved.workspaces {
+        collect_saved_windows_in_container(&ws.root, &mut slots);
+        for fw in &ws.floating {
+            slots.push(fw);
+        }
+    }
+
+    let mut live_ids: Vec<WindowId> = state.windows.keys().copied().collect();
+    live_ids.sort_by_key(|w| w.0);
+
+    let mut matched: HashMap<usize, WindowId> = HashMap::new();
+    let mut claimed: HashSet<WindowId> = HashSet::new();
+
+    // Pass 1: exact HWND / WindowId match (handles daemon restarts without app restarts).
+    for (idx, sw) in slots.iter().enumerate() {
+        let wid = WindowId(sw.window_id);
+        if state.windows.contains_key(&wid) && claimed.insert(wid) {
+            matched.insert(idx, wid);
+        }
+    }
+
+    // Pass 2: exact app_bundle_id + title match (handles app restarts / reboots).
+    for (idx, sw) in slots.iter().enumerate() {
+        if matched.contains_key(&idx) || sw.app_bundle_id.is_empty() {
+            continue;
+        }
+        if let Some(&wid) = live_ids.iter().find(|&&wid| {
+            !claimed.contains(&wid)
+                && state.windows.get(&wid).is_some_and(|w| {
+                    w.app_bundle_id == sw.app_bundle_id && w.title == sw.title
+                })
+        }) {
+            claimed.insert(wid);
+            matched.insert(idx, wid);
+        }
+    }
+
+    // Pass 3: fallback by app_bundle_id (or app_name if bundle_id is empty).
+    for (idx, sw) in slots.iter().enumerate() {
+        if matched.contains_key(&idx) {
+            continue;
+        }
+        if let Some(&wid) = live_ids.iter().find(|&&wid| {
+            !claimed.contains(&wid)
+                && state.windows.get(&wid).is_some_and(|w| {
+                    if !sw.app_bundle_id.is_empty() {
+                        w.app_bundle_id == sw.app_bundle_id
+                    } else {
+                        !sw.app_name.is_empty() && w.app_name == sw.app_name
+                    }
+                })
+        }) {
+            claimed.insert(wid);
+            matched.insert(idx, wid);
+        }
+    }
+
+    matched
+}
+
+fn detach_window_from_current_workspace(state: &mut WmState, wid: WindowId) {
+    let Some(w) = state.windows.get(&wid) else {
+        return;
+    };
+    let ws_name = w.workspace.clone();
+    match w.placement {
+        WindowPlacement::Tiled(cid) => {
+            if let Some(c) = state.containers.get_mut(&cid) {
+                c.remove_child(TilingChild::Window(wid));
+            }
+        }
+        WindowPlacement::Floating => {
+            if let Some(ws) = state.workspaces.get_mut(&ws_name) {
+                ws.floating_windows.retain(|&id| id != wid);
+            }
+        }
+        WindowPlacement::Minimized(_) => {}
+    }
+    if let Some(ws) = state.workspaces.get_mut(&ws_name) {
+        if ws.mru_window == Some(wid) {
+            ws.mru_window = None;
+        }
+    }
+}
+
+fn populate_container_from_saved(
+    state: &mut WmState,
+    cid: ContainerId,
+    ws_name: &str,
+    saved: &SavedContainer,
+    matched: &HashMap<usize, WindowId>,
+    slot_cursor: &mut usize,
+) -> usize {
+    if let Some(c) = state.containers.get_mut(&cid) {
+        c.layout = saved.layout;
+        c.orientation = saved.orientation;
+    }
+
+    let mut placed_tiled = 0usize;
+    for (i, node) in saved.children.iter().enumerate() {
+        let weight = saved
+            .weights
+            .get(i)
+            .copied()
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .unwrap_or(1.0);
+        let niri_frac = saved
+            .niri_fractions
+            .get(i)
+            .copied()
+            .flatten()
+            .filter(|f| f.is_finite() && (0.15..=1.0).contains(f));
+
+        match node {
+            SavedNode::Window(sw) => {
+                let slot = *slot_cursor;
+                *slot_cursor += 1;
+                let Some(&wid) = matched.get(&slot) else {
+                    continue;
+                };
+                let is_minimized = state
+                    .windows
+                    .get(&wid)
+                    .is_some_and(|w| matches!(w.placement, WindowPlacement::Minimized(_)));
+                if let Some(w) = state.windows.get_mut(&wid) {
+                    w.workspace = ws_name.to_string();
+                    w.is_fullscreen = sw.is_fullscreen;
+                    if let Some(fr) = sw.floating_rect {
+                        w.floating_rect = Some(fr.to_rect());
+                    }
+                    if !is_minimized {
+                        w.placement = WindowPlacement::Tiled(cid);
+                    }
+                }
+                if !is_minimized {
+                    if let Some(c) = state.containers.get_mut(&cid) {
+                        let child = TilingChild::Window(wid);
+                        c.insert_child(child, None, Some(weight));
+                        if let Some(f) = niri_frac {
+                            c.niri_fractions.insert(child, f);
+                        }
+                    }
+                    placed_tiled += 1;
+                }
+            }
+            SavedNode::Container(sub) => {
+                let sub_id = state.alloc_container(
+                    ContainerParent::Container(cid),
+                    sub.layout,
+                    sub.orientation,
+                );
+                let sub_count = populate_container_from_saved(
+                    state,
+                    sub_id,
+                    ws_name,
+                    sub,
+                    matched,
+                    slot_cursor,
+                );
+                if sub_count > 0 {
+                    if let Some(c) = state.containers.get_mut(&cid) {
+                        let child = TilingChild::Container(sub_id);
+                        c.insert_child(child, None, Some(weight));
+                        if let Some(f) = niri_frac {
+                            c.niri_fractions.insert(child, f);
+                        }
+                    }
+                    placed_tiled += sub_count;
+                } else {
+                    state.containers.shift_remove(&sub_id);
+                }
+            }
+        }
+    }
+
+    placed_tiled
+}
+
+/// Restores saved workspaces, container trees, weights, floating rects, and visible workspaces
+/// onto `state` for any currently live windows that match `saved`.
+/// Returns the number of live windows restored from `saved`.
+pub fn restore_layout(state: &mut WmState, saved: &SavedLayout) -> usize {
+    if saved.version != SAVED_LAYOUT_VERSION {
+        return 0;
+    }
+
+    let matched = match_saved_windows(state, saved);
+    let restored_count = matched.len();
+
+    for &wid in matched.values() {
+        detach_window_from_current_workspace(state, wid);
+    }
+
+    let mut slot_cursor = 0usize;
+    for sws in &saved.workspaces {
+        let preferred_mon = state
+            .monitor_slot(sws.monitor_id)
+            .map(|m| m.info.id)
+            .unwrap_or_else(|| state.main_monitor_id());
+        state.ensure_workspace(&sws.name, Some(preferred_mon));
+
+        let target_mon = state
+            .force_assigned_monitor_id(&sws.name)
+            .unwrap_or(preferred_mon);
+        if let Some(ws) = state.workspaces.get_mut(&sws.name) {
+            ws.monitor_id = target_mon;
+        }
+
+        let root_id = state.workspaces[&sws.name].root_container;
+        populate_container_from_saved(
+            state,
+            root_id,
+            &sws.name,
+            &sws.root,
+            &matched,
+            &mut slot_cursor,
+        );
+
+        for fw in &sws.floating {
+            let slot = slot_cursor;
+            slot_cursor += 1;
+            let Some(&wid) = matched.get(&slot) else {
+                continue;
+            };
+            let is_minimized = state
+                .windows
+                .get(&wid)
+                .is_some_and(|w| matches!(w.placement, WindowPlacement::Minimized(_)));
+            if let Some(w) = state.windows.get_mut(&wid) {
+                w.workspace = sws.name.clone();
+                w.is_fullscreen = fw.is_fullscreen;
+                if let Some(fr) = fw.floating_rect {
+                    w.floating_rect = Some(fr.to_rect());
+                }
+                if !is_minimized {
+                    w.placement = WindowPlacement::Floating;
+                }
+            }
+            if !is_minimized {
+                if let Some(ws) = state.workspaces.get_mut(&sws.name) {
+                    if !ws.floating_windows.contains(&wid) {
+                        ws.floating_windows.push(wid);
+                    }
+                }
+            }
+        }
+    }
+
+    for sm in &saved.monitors {
+        let target_mon_id = state
+            .monitor_slot(sm.id)
+            .map(|m| m.info.id)
+            .or_else(|| {
+                state
+                    .monitors
+                    .iter()
+                    .find(|m| m.info.name == sm.name)
+                    .map(|m| m.info.id)
+            });
+        if let Some(mon_id) = target_mon_id {
+            let _ = state.set_visible_workspace(mon_id, &sm.visible_workspace);
+        }
+    }
+
+    state.refresh_model();
+    restored_count
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -612,7 +612,7 @@ pub fn execute_command(state: &mut WmState, cmd: &CmdArgs, ctx: &ExecContext) ->
             match state.set_visible_workspace(dst_mon, &ws_name) {
                 Ok(()) => {
                     if state.focus.workspace == ws_name {
-                        state.focus.monitor_id = dst_mon;
+                        state.set_focus(ws_name, state.focus.window_id);
                     }
                     CommandOutput::ok()
                 }
@@ -658,11 +658,16 @@ pub fn execute_command(state: &mut WmState, cmd: &CmdArgs, ctx: &ExecContext) ->
                 MousePosition::WindowLazyCenter | MousePosition::WindowForceCenter
             ) {
                 if let Some(wid) = state.focus.window_id {
+                    let mon_rect = state
+                        .monitor_slot(state.focus.monitor_id)
+                        .map(|m| m.info.rect);
                     let needs_relayout = state.window_is_in_focus_sensitive_layout(wid)
-                        || state
-                            .windows
-                            .get(&wid)
-                            .is_some_and(|w| w.last_applied_physical_rect.is_none());
+                        || state.windows.get(&wid).is_some_and(|w| {
+                            match w.last_applied_physical_rect {
+                                None => true,
+                                Some(r) => mon_rect.is_some_and(|mr| !mr.contains(r.center())),
+                            }
+                        });
                     if needs_relayout {
                         apply_layout(state);
                     }
