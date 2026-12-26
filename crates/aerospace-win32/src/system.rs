@@ -277,6 +277,13 @@ pub fn hidden_windows_state_path() -> Option<PathBuf> {
     Some(base.join("aerospace-win").join("hidden-windows.json"))
 }
 
+pub fn layout_state_path() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("TEMP").map(PathBuf::from))?;
+    Some(base.join("aerospace-win").join("layout-state.json"))
+}
+
 pub fn persist_hidden_windows(ids: &[u64]) {
     let Some(path) = hidden_windows_state_path() else {
         return;

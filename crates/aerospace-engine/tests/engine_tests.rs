@@ -472,3 +472,503 @@ fn niri_scrollable_strip_layout_animate_scroll_resize_and_move_mouse() {
         "sync_os_focus must not emit PlatformEffect::FocusWindow to prevent OS focus ping-pong"
     );
 }
+
+fn assert_rect_inside(rect: Rect, bounds: Rect, label: &str) {
+    assert!(
+        rect.width >= 1.0 && rect.height >= 1.0,
+        "{label}: expected width/height >= 1.0, got {rect:?}"
+    );
+    assert!(
+        rect.min_x() >= bounds.min_x() - 1e-6
+            && rect.max_x() <= bounds.max_x() + 1e-6
+            && rect.min_y() >= bounds.min_y() - 1e-6
+            && rect.max_y() <= bounds.max_y() + 1e-6,
+        "{label}: rect {rect:?} lies outside monitor visible_rect {bounds:?}"
+    );
+}
+
+#[test]
+fn bug2_asymmetric_tiles_weights_on_smaller_negative_x_monitor_stay_in_bounds() {
+    let parsed = parse_config(
+        r#"
+        config-version = 2
+        persistent-workspaces = ['1', '2']
+        "#,
+    );
+    assert!(parsed.errors.is_empty());
+
+    // Secondary 1080p monitor placed to the left (negative X), primary 4K monitor at X=0.
+    // Note: sort_and_number_monitors orders by min_x, so small_mon gets id=1 and big_mon gets id=2.
+    let small_mon = MonitorInfo {
+        id: 1,
+        name: "Left 1080p".into(),
+        rect: Rect::new(-1920.0, 0.0, 1920.0, 1080.0),
+        visible_rect: Rect::new(-1920.0, 0.0, 1920.0, 1040.0),
+        is_main: false,
+    };
+    let big_mon = MonitorInfo {
+        id: 2,
+        name: "Primary 4K".into(),
+        rect: Rect::new(0.0, 0.0, 3840.0, 2160.0),
+        visible_rect: Rect::new(0.0, 0.0, 3840.0, 2120.0),
+        is_main: true,
+    };
+    let mut state = WmState::new(parsed.config, None, vec![small_mon.clone(), big_mon.clone()]);
+
+    // Main monitor (id=2) initially has workspace "2". Add 2 tiled windows and make weights strongly asymmetric.
+    let big_ws = state.monitor_slot(2).unwrap().visible_workspace.clone();
+    state.set_focus(big_ws.clone(), None);
+    state.add_window(snap(1, "wt", "Wide"), false);
+    state.add_window(snap(2, "code", "Narrow"), false);
+    state.set_focus(big_ws.clone(), Some(WindowId(1)));
+    apply_layout(&mut state);
+
+    // Resize window 1 much wider than window 2 (weights ~3500 vs ~340 on 3840px wide monitor).
+    run(&mut state, "resize width +1580");
+    let r1_big = state.windows[&WindowId(1)].last_applied_physical_rect.unwrap();
+    let r2_big = state.windows[&WindowId(2)].last_applied_physical_rect.unwrap();
+    assert_rect_inside(r1_big, big_mon.visible_rect, "big mon w1");
+    assert_rect_inside(r2_big, big_mon.visible_rect, "big mon w2");
+
+    // Move this workspace to the smaller negative-X monitor (id=1).
+    let out = run(&mut state, "move-workspace-to-monitor 1");
+    assert_eq!(out.exit_code, 0);
+
+    for wid in [WindowId(1), WindowId(2)] {
+        let r = state.windows[&wid]
+            .last_applied_physical_rect
+            .expect("tiled window should have physical rect");
+        assert_rect_inside(r, small_mon.visible_rect, &format!("after ws move w{}", wid.0));
+    }
+
+    // Now add a floating window on the big monitor, move it to the small monitor, and exit floating mode.
+    let new_big_ws = state.monitor_slot(2).unwrap().visible_workspace.clone();
+    state.set_focus(new_big_ws, None);
+    let mut float_snap = snap(3, "notepad", "Float");
+    float_snap.is_floating_heuristic = true;
+    float_snap.rect = Rect::new(100.0, 100.0, 3000.0, 1800.0);
+    state.add_window(float_snap, false);
+    state.set_focus(state.windows[&WindowId(3)].workspace.clone(), Some(WindowId(3)));
+    apply_layout(&mut state);
+
+    let out = run(&mut state, "move-node-to-monitor --focus-follows-window 1");
+    assert_eq!(out.exit_code, 0);
+
+    // Projected floating window should also fit inside the smaller monitor.
+    let proj = state.windows[&WindowId(3)].floating_rect.unwrap();
+    assert_rect_inside(proj, small_mon.visible_rect, "projected floating w3");
+
+    // Exit floating mode (`layout tiling`): all 3 tiled windows must stay strictly inside small_mon.
+    let out = run(&mut state, "layout tiling");
+    assert_eq!(out.exit_code, 0);
+    assert!(matches!(
+        state.windows[&WindowId(3)].placement,
+        WindowPlacement::Tiled(_)
+    ));
+    for wid in [WindowId(1), WindowId(2), WindowId(3)] {
+        let w = &state.windows[&wid];
+        assert!(!w.is_hidden, "w{} should not be hidden", wid.0);
+        let r = w
+            .last_applied_physical_rect
+            .expect("tiled window should have physical rect");
+        assert_rect_inside(r, small_mon.visible_rect, &format!("after unfloat w{}", wid.0));
+    }
+}
+
+#[test]
+fn bug2_dragged_floating_window_transfers_to_target_monitor_before_tiling() {
+    let parsed = parse_config(aerospace_core::config::DEFAULT_CONFIG_TOML);
+    let monitors = two_monitors();
+    let mon2 = monitors[1].clone();
+    let mut state = WmState::new(parsed.config, None, monitors);
+
+    // Create a floating window on Monitor 1 (workspace "1").
+    let mut float_snap = snap(10, "calc", "Calculator");
+    float_snap.is_floating_heuristic = true;
+    float_snap.rect = Rect::new(200.0, 200.0, 600.0, 400.0);
+    state.add_window(float_snap, false);
+    state.set_focus("1".into(), Some(WindowId(10)));
+    apply_layout(&mut state);
+
+    let mon2_ws = state.monitor_slot(2).unwrap().visible_workspace.clone();
+    assert_eq!(state.windows[&WindowId(10)].workspace, "1");
+
+    // User drags the floating window onto Monitor 2 (rect centered inside mon2).
+    let dragged_rect = Rect::new(2100.0, 200.0, 600.0, 400.0);
+    state.update_window_metadata(WindowId(10), None, Some(dragged_rect), None);
+    apply_layout(&mut state);
+
+    assert_eq!(
+        state.windows[&WindowId(10)].workspace, mon2_ws,
+        "Dragged floating window should transfer to Monitor 2's visible workspace"
+    );
+    assert_eq!(state.focus.workspace, mon2_ws);
+    assert_eq!(state.focus.monitor_id, 2);
+
+    // Exit floating mode -> should tile on Monitor 2 and lie strictly within Monitor 2's visible_rect.
+    let out = run(&mut state, "layout tiling");
+    assert_eq!(out.exit_code, 0);
+    let w = &state.windows[&WindowId(10)];
+    assert!(matches!(w.placement, WindowPlacement::Tiled(_)));
+    assert_eq!(w.workspace, mon2_ws);
+    assert!(!w.is_hidden);
+    let r = w
+        .last_applied_physical_rect
+        .expect("un-floated window should have physical rect");
+    assert_rect_inside(r, mon2.visible_rect, "dragged then tiled w10");
+}
+
+#[test]
+fn bug2_move_floating_window_to_monitor_then_unfloat_across_layouts() {
+    for (layout_name, layout_cmd) in [
+        ("tiles", "layout tiles"),
+        ("accordion", "layout accordion"),
+        ("niri", "layout h_niri"),
+    ] {
+        for focus_follows in [false, true] {
+            let parsed = parse_config(
+                r#"
+                config-version = 2
+                persistent-workspaces = ['1', '2']
+                [niri]
+                default-column-width = 0.5
+                center-focused-column = 'on-overflow'
+                animation-duration-ms = 180
+                "#,
+            );
+            let monitors = two_monitors();
+            let mon2 = monitors[1].clone();
+            let mut state = WmState::new(parsed.config, None, monitors);
+
+            let mon2_ws = state.monitor_slot(2).unwrap().visible_workspace.clone();
+            let mon2_root = state.workspaces[&mon2_ws].root_container;
+
+            // Set Monitor 2 workspace to the layout under test.
+            state.set_focus(mon2_ws.clone(), None);
+            let _ = run(&mut state, &format!("{layout_cmd} --root"));
+
+            // For Niri, populate 3 windows, scroll to produce a non-zero scroll_offset,
+            // then remove all windows so the Niri container is emptied with stale scroll state.
+            if layout_name == "niri" {
+                for id in 100..=102 {
+                    state.add_window(snap(id, "tmp", &format!("Tmp {id}")), false);
+                }
+                state.set_focus(mon2_ws.clone(), Some(WindowId(100)));
+                apply_layout(&mut state);
+                run(&mut state, "focus right");
+                run(&mut state, "focus right");
+                assert!(
+                    state.containers[&mon2_root].scroll_offset > 0.0,
+                    "Expected non-zero scroll_offset before emptying Niri container"
+                );
+                for id in 100..=102 {
+                    state.remove_window(WindowId(id));
+                }
+                apply_layout(&mut state);
+                assert_eq!(
+                    state.containers[&mon2_root].scroll_offset, 0.0,
+                    "Empty Niri container should reset scroll_offset to 0.0"
+                );
+                assert!(
+                    !state.containers[&mon2_root].niri_scroll_initialized,
+                    "Empty Niri container should reset niri_scroll_initialized"
+                );
+            }
+
+            // Create a floating window on Monitor 1 (workspace "1").
+            state.set_focus("1".into(), None);
+            let mut float_snap = snap(50, "notepad", "FloatWin");
+            float_snap.is_floating_heuristic = true;
+            float_snap.rect = Rect::new(100.0, 100.0, 800.0, 600.0);
+            state.add_window(float_snap, false);
+            state.set_focus("1".into(), Some(WindowId(50)));
+            apply_layout(&mut state);
+            state.drain_effects();
+
+            let move_cmd = if focus_follows {
+                "move-node-to-monitor --focus-follows-window 2"
+            } else {
+                "move-node-to-monitor 2"
+            };
+            let out = run(&mut state, move_cmd);
+            assert_eq!(out.exit_code, 0);
+            assert_eq!(state.windows[&WindowId(50)].workspace, mon2_ws);
+            state.drain_effects();
+
+            let tile_cmd = if focus_follows {
+                "layout tiling"
+            } else {
+                "layout tiling --window-id 50"
+            };
+            let out = run(&mut state, tile_cmd);
+            assert_eq!(out.exit_code, 0);
+
+            let w = &state.windows[&WindowId(50)];
+            assert!(
+                matches!(w.placement, WindowPlacement::Tiled(_)),
+                "layout={layout_name} focus_follows={focus_follows}: expected Tiled"
+            );
+            assert!(
+                !w.is_hidden,
+                "layout={layout_name} focus_follows={focus_follows}: expected !is_hidden"
+            );
+            let r = w
+                .last_applied_physical_rect
+                .expect("un-floated window should have physical rect");
+            assert_rect_inside(
+                r,
+                mon2.visible_rect,
+                &format!("layout={layout_name} focus_follows={focus_follows}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn niri_dual_monitor_seam_clips_right_column_instead_of_leaving_blank_half() {
+    let cfg = parse_config(
+        r#"
+        config-version = 2
+        default-root-container-layout = 'niri'
+        persistent-workspaces = ['1', '2']
+        gaps.inner.horizontal = 8
+        gaps.inner.vertical = 8
+        gaps.outer.left = 0
+        gaps.outer.right = 0
+        gaps.outer.top = 0
+        gaps.outer.bottom = 0
+
+        [niri]
+        default-column-width = 0.5
+        center-focused-column = 'on-overflow'
+        animation-duration-ms = 180
+        "#,
+    )
+    .config;
+
+    let mon1 = MonitorInfo {
+        id: 1,
+        name: "LeftMon".into(),
+        rect: Rect::new(0.0, 0.0, 2560.0, 1600.0),
+        visible_rect: Rect::new(0.0, 0.0, 2560.0, 1552.0),
+        is_main: true,
+    };
+    let mon2 = MonitorInfo {
+        id: 2,
+        name: "RightMon".into(),
+        rect: Rect::new(2560.0, 0.0, 2560.0, 1440.0),
+        visible_rect: Rect::new(2560.0, 0.0, 2560.0, 1392.0),
+        is_main: false,
+    };
+
+    let mut state = WmState::new(cfg, None, vec![mon1.clone(), mon2]);
+    for id in 1..=4 {
+        state.add_window(snap(id, "term", &format!("Win {id}")), false);
+    }
+    // Widen Col 1 (Window 2) to ~0.78 so Col 0 (0.5) + Col 1 (0.78) overflows mon1's right seam.
+    let root = state.workspaces["1"].root_container;
+    state
+        .containers
+        .get_mut(&root)
+        .unwrap()
+        .niri_fractions
+        .insert(aerospace_engine::tree::TilingChild::Window(WindowId(2)), 0.78);
+
+    state.set_focus("1".into(), Some(WindowId(1)));
+    apply_layout(&mut state);
+    state.drain_effects();
+
+    // Col 1 must NOT be hidden leaving the right half of mon1 blank, and must not bleed onto mon2.
+    assert!(
+        !state.windows[&WindowId(2)].is_hidden,
+        "Right neighbor column on dual-monitor seam should stay visible instead of leaving right half blank"
+    );
+    let r2 = state.windows[&WindowId(2)]
+        .last_applied_physical_rect
+        .expect("Right neighbor column should have a physical rect");
+    assert_rect_inside(r2, mon1.visible_rect, "clipped right neighbor on mon1");
+    assert!(
+        (r2.max_x() - mon1.visible_rect.max_x()).abs() < 2.0,
+        "Clipped right neighbor should reach mon1 right edge, got {r2:?}"
+    );
+
+    // Focusing Col 1 restores its full ~78% width cleanly.
+    run(&mut state, "focus right");
+    let r2_focused = state.windows[&WindowId(2)]
+        .last_applied_physical_rect
+        .expect("Focused Col 1 should have physical rect");
+    assert!(
+        r2_focused.width > 1900.0,
+        "Focused Col 1 should restore full ~78% width, got {}",
+        r2_focused.width
+    );
+
+    // Focusing Col 2 (0.5, centered by on-overflow) must still show Col 3 (0.5) on the right without bleeding onto mon2.
+    run(&mut state, "focus right");
+    assert!(
+        !state.windows[&WindowId(4)].is_hidden,
+        "Col 3 should stay visible on right when Col 2 is centered on dual-monitor seam"
+    );
+    let r4 = state.windows[&WindowId(4)]
+        .last_applied_physical_rect
+        .expect("Col 3 should have physical rect");
+    assert_rect_inside(r4, mon1.visible_rect, "clipped Col 3 on mon1");
+}
+
+fn temp_layout_file(test_name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "aerospace-win-test-{}-{}",
+        std::process::id(),
+        test_name
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir.join("layout-state.json")
+}
+
+#[test]
+fn auto_save_writes_only_after_idle_duration_with_valid_saved_layout() {
+    use aerospace_engine::persistence::{LayoutAutoSaver, SavedLayout, SAVED_LAYOUT_VERSION};
+    use std::time::{Duration, Instant};
+
+    let parsed = parse_config("config-version = 2\npersistent-workspaces = ['1', '2', '3']\n");
+    let mut state = WmState::new(parsed.config, None, vec![two_monitors()[0].clone()]);
+    state.add_window(snap(10, "wt", "Terminal"), false);
+    state.add_window(snap(20, "code", "Editor"), false);
+    apply_layout(&mut state);
+
+    let path = temp_layout_file("writes_after_idle");
+    let idle = Duration::from_secs(5);
+    let t0 = Instant::now();
+    let mut saver = LayoutAutoSaver::new(idle, None);
+
+    saver.observe(&state, t0);
+    assert_eq!(saver.time_until_flush(t0), Some(idle));
+    assert!(!saver.flush_if_ready(t0 + Duration::from_secs(4), &path).unwrap());
+    assert!(!path.exists(), "must not write before idle_duration elapses");
+
+    assert!(saver.flush_if_ready(t0 + idle, &path).unwrap());
+    assert!(path.exists(), "must write once idle_duration elapses");
+    assert_eq!(saver.time_until_flush(t0 + idle), None);
+
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let decoded: SavedLayout = serde_json::from_str(&raw).unwrap();
+    assert_eq!(decoded.version, SAVED_LAYOUT_VERSION);
+    assert_eq!(decoded, SavedLayout::from_state(&state));
+    // Empty non-visible persistent workspaces ('2', '3') are omitted; visible '1' is preserved.
+    assert_eq!(decoded.workspaces.len(), 1);
+    assert_eq!(decoded.workspaces[0].name, "1");
+    assert_eq!(decoded.workspaces[0].root.children.len(), 2);
+
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn auto_save_does_not_rewrite_unchanged_layout() {
+    use aerospace_engine::persistence::LayoutAutoSaver;
+    use std::time::{Duration, Instant};
+
+    let parsed = parse_config("config-version = 2\npersistent-workspaces = ['1']\n");
+    let mut state = WmState::new(parsed.config, None, vec![two_monitors()[0].clone()]);
+    state.add_window(snap(1, "wt", "Terminal"), false);
+    apply_layout(&mut state);
+
+    let path = temp_layout_file("no_rewrite_unchanged");
+    let idle = Duration::from_secs(5);
+    let t0 = Instant::now();
+    let mut saver = LayoutAutoSaver::new(idle, None);
+
+    saver.observe(&state, t0);
+    assert!(saver.flush_if_ready(t0 + idle, &path).unwrap());
+    let first_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+    // Remove the file to prove a second flush does not touch disk at all.
+    std::fs::remove_file(&path).unwrap();
+    let t1 = t0 + Duration::from_secs(10);
+    saver.observe(&state, t1);
+    assert_eq!(saver.time_until_flush(t1), None);
+    assert!(!saver.flush_if_ready(t1 + idle, &path).unwrap());
+    assert!(!path.exists(), "unchanged layout must not rewrite file");
+
+    // Re-observing repeatedly after another idle interval still does not write.
+    let t2 = t1 + Duration::from_secs(20);
+    saver.observe(&state, t2);
+    assert!(!saver.flush_if_ready(t2 + idle, &path).unwrap());
+    assert!(!path.exists());
+    let _ = first_mtime;
+
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn auto_save_change_resets_timer_and_revert_cancels_pending_write() {
+    use aerospace_engine::persistence::LayoutAutoSaver;
+    use std::time::{Duration, Instant};
+
+    let parsed = parse_config("config-version = 2\npersistent-workspaces = ['1']\n");
+    let mut state = WmState::new(parsed.config, None, vec![two_monitors()[0].clone()]);
+    state.add_window(snap(1, "wt", "Terminal"), false);
+    apply_layout(&mut state);
+
+    let path = temp_layout_file("reset_and_revert");
+    let idle = Duration::from_secs(5);
+    let t0 = Instant::now();
+    let mut saver = LayoutAutoSaver::new(idle, None);
+
+    // Save initial state.
+    saver.observe(&state, t0);
+    assert!(saver.flush_if_ready(t0 + idle, &path).unwrap());
+
+    // Mutate layout at t1 -> timer starts.
+    let t1 = t0 + Duration::from_secs(6);
+    state.add_window(snap(2, "code", "Editor"), false);
+    apply_layout(&mut state);
+    saver.observe(&state, t1);
+    assert_eq!(saver.time_until_flush(t1), Some(idle));
+
+    // Mutate again at t1 + 3s -> timer resets to full idle duration from t2.
+    let t2 = t1 + Duration::from_secs(3);
+    state.add_window(snap(3, "chrome", "Browser"), false);
+    apply_layout(&mut state);
+    saver.observe(&state, t2);
+    assert_eq!(saver.time_until_flush(t2), Some(idle));
+    // At t1 + 5s (only 2s after t2), must NOT flush yet.
+    assert!(!saver.flush_if_ready(t1 + idle, &path).unwrap());
+
+    // Revert back to the already-saved layout -> pending write is cancelled.
+    let t3 = t2 + Duration::from_secs(2);
+    state.remove_window(WindowId(3));
+    state.remove_window(WindowId(2));
+    apply_layout(&mut state);
+    saver.observe(&state, t3);
+    assert_eq!(saver.time_until_flush(t3), None);
+    assert!(!saver.flush_if_ready(t3 + idle, &path).unwrap());
+
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn auto_save_with_initial_saved_matching_disk_does_not_rewrite() {
+    use aerospace_engine::persistence::{serialize_layout, LayoutAutoSaver};
+    use std::time::{Duration, Instant};
+
+    let parsed = parse_config("config-version = 2\npersistent-workspaces = ['1']\n");
+    let mut state = WmState::new(parsed.config, None, vec![two_monitors()[0].clone()]);
+    state.add_window(snap(1, "wt", "Terminal"), false);
+    apply_layout(&mut state);
+
+    let existing_json = serialize_layout(&state).unwrap();
+    let path = temp_layout_file("initial_saved_matches");
+    let idle = Duration::from_secs(5);
+    let t0 = Instant::now();
+
+    let mut saver = LayoutAutoSaver::new(idle, Some(existing_json));
+    saver.observe(&state, t0);
+    assert_eq!(saver.time_until_flush(t0), None);
+    assert!(!saver.flush_if_ready(t0 + idle, &path).unwrap());
+    assert!(
+        !path.exists(),
+        "fresh saver initialized with matching disk JSON must not rewrite file"
+    );
+
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}

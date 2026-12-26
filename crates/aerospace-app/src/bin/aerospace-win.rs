@@ -11,6 +11,7 @@ use aerospace_engine::commands::{
     execute_command, execute_shell, trigger_hotkey, CommandOutput, ExecContext, EXIT_FAIL, EXIT_OK,
 };
 use aerospace_engine::layout::apply_layout;
+use aerospace_engine::persistence::LayoutAutoSaver;
 use aerospace_engine::tree::{PlatformEffect, WindowPlacement, WindowSnapshot, WmEvent, WmState};
 use aerospace_ipc::{
     default_pipe_name, ClientRequest, PipeListener, PipeStream, ServerAnswer,
@@ -23,9 +24,9 @@ use aerospace_win32::monitors::enumerate_monitors;
 use aerospace_win32::scroll_animator::{ScrollAnimItem, ScrollAnimator};
 use aerospace_win32::system::{
     attach_parent_console, enable_per_monitor_dpi_awareness, execute_volume,
-    install_ctrl_c_handler, load_and_clear_crashed_hidden_windows, persist_hidden_windows,
-    set_start_at_login, spawn_process_detached, spawn_shell_detached, ConfigWatcher,
-    SingleInstanceGuard,
+    install_ctrl_c_handler, layout_state_path, load_and_clear_crashed_hidden_windows,
+    persist_hidden_windows, set_start_at_login, spawn_process_detached, spawn_shell_detached,
+    ConfigWatcher, SingleInstanceGuard,
 };
 use aerospace_win32::tray::{
     start_tray_thread, update_tray_snapshot, TrayAction, TraySnapshot, TrayWindowEntry,
@@ -34,7 +35,7 @@ use aerospace_win32::tray::{
 use aerospace_win32::windows_api::{
     batch_park_windows_offscreen, batch_set_window_rects, close_window, dwm_flush,
     ensure_window_onscreen, enumerate_windows, focus_window, get_cursor_pos,
-    get_foreground_window, get_visible_window_rect, get_window_title, hwnd_from_id,
+    get_foreground_window, get_visible_window_rect, get_window_title, hide_window, hwnd_from_id,
     inspect_window, is_window_visible, park_window_offscreen, restore_window_transitions,
     set_cursor_pos, set_window_rect, show_window, OsWindowInfo,
 };
@@ -42,10 +43,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -426,6 +427,23 @@ fn main() -> ExitCode {
 
     let mut _watcher = setup_watcher(&state, loaded.path.as_deref(), &tx);
 
+    let layout_save_idle = std::env::var("AEROSPACE_LAYOUT_SAVE_IDLE_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_secs(5));
+    let layout_save_path = if !opts.no_manage_windows {
+        layout_state_path()
+    } else {
+        None
+    };
+    let mut layout_saver = layout_save_path.as_ref().map(|path| {
+        let initial_saved = std::fs::read_to_string(path).ok();
+        let mut saver = LayoutAutoSaver::new(layout_save_idle, initial_saved);
+        saver.observe(&state, Instant::now());
+        saver
+    });
+
     // Start Named Pipe IPC server thread.
     let stop_ipc = Arc::new(AtomicBool::new(false));
     start_ipc_server(opts.pipe_name.clone(), tx.clone(), Arc::clone(&stop_ipc));
@@ -437,7 +455,41 @@ fn main() -> ExitCode {
     );
 
     // Main event loop.
-    while let Ok(msg) = rx.recv() {
+    loop {
+        let msg = match layout_saver
+            .as_ref()
+            .and_then(|s| s.time_until_flush(Instant::now()))
+        {
+            Some(wait) => match rx.recv_timeout(wait) {
+                Ok(m) => m,
+                Err(RecvTimeoutError::Timeout) => {
+                    if let (Some(saver), Some(path)) =
+                        (layout_saver.as_mut(), layout_save_path.as_deref())
+                    {
+                        match saver.flush_if_ready(Instant::now(), path) {
+                            Ok(true) => {
+                                tracing::debug!("auto-saved layout state to {}", path.display());
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                tracing::warn!(
+                                    "failed to auto-save layout state to {}: {e}",
+                                    path.display()
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+            None => match rx.recv() {
+                Ok(m) => m,
+                Err(_) => break,
+            },
+        };
+
+        let mut state_may_have_changed = false;
         match msg {
             DaemonMsg::Shutdown => break,
             DaemonMsg::Hotkey(ev) => {
@@ -455,6 +507,7 @@ fn main() -> ExitCode {
                     &scroll_animator,
                     opts.no_manage_windows,
                 );
+                state_may_have_changed = true;
             }
             DaemonMsg::WinEvent(ev) => {
                 handle_win_event(&mut state, ev, &hidden_by_wm, &mut parked_niri);
@@ -468,6 +521,7 @@ fn main() -> ExitCode {
                     &scroll_animator,
                     opts.no_manage_windows,
                 );
+                state_may_have_changed = true;
             }
             DaemonMsg::Tray(act) => match act {
                 TrayAction::Quit => break,
@@ -491,6 +545,7 @@ fn main() -> ExitCode {
                         &scroll_animator,
                         opts.no_manage_windows,
                     );
+                    state_may_have_changed = true;
                 }
                 TrayAction::ReloadConfig => {
                     let _ = reload_config_live(
@@ -512,6 +567,7 @@ fn main() -> ExitCode {
                         &scroll_animator,
                         opts.no_manage_windows,
                     );
+                    state_may_have_changed = true;
                 }
                 TrayAction::DisplayChanged => {
                     state.update_monitors(enumerate_monitors());
@@ -526,6 +582,16 @@ fn main() -> ExitCode {
                         &scroll_animator,
                         opts.no_manage_windows,
                     );
+                    if !opts.no_manage_windows && !parked_niri.is_empty() {
+                        let repark: Vec<(WindowId, Option<aerospace_core::model::Rect>)> =
+                            parked_niri
+                                .iter()
+                                .copied()
+                                .map(|wid| (wid, is_window_in_visible_niri_workspace(&state, wid)))
+                                .collect();
+                        batch_park_windows_offscreen(&repark);
+                    }
+                    state_may_have_changed = true;
                 }
                 TrayAction::SwitchWorkspace(ws_name) => {
                     state.set_focus(ws_name, None);
@@ -541,6 +607,7 @@ fn main() -> ExitCode {
                         &scroll_animator,
                         opts.no_manage_windows,
                     );
+                    state_may_have_changed = true;
                 }
                 TrayAction::FocusWindow(wid) => {
                     if let Some(w) = state.windows.get(&wid) {
@@ -558,6 +625,7 @@ fn main() -> ExitCode {
                             &scroll_animator,
                             opts.no_manage_windows,
                         );
+                        state_may_have_changed = true;
                     }
                 }
             },
@@ -581,6 +649,7 @@ fn main() -> ExitCode {
                     &scroll_animator,
                     opts.no_manage_windows,
                 );
+                state_may_have_changed = true;
             }
             DaemonMsg::IpcRequest { req, reply_tx } => {
                 state.mouse_position = get_cursor_pos();
@@ -603,6 +672,7 @@ fn main() -> ExitCode {
                     opts.no_manage_windows,
                 );
                 let _ = reply_tx.send(answer);
+                state_may_have_changed = true;
             }
             DaemonMsg::IpcSubscribe {
                 events,
@@ -628,6 +698,12 @@ fn main() -> ExitCode {
                     }
                 });
                 subscribers.push(Subscriber { events, tx: sub_tx });
+            }
+        }
+
+        if state_may_have_changed {
+            if let Some(ref mut saver) = layout_saver {
+                saver.observe(&state, Instant::now());
             }
         }
     }
@@ -929,13 +1005,14 @@ fn flush_effects(
     let mut deferred_focus: Option<WindowId> = None;
     let mut pending_rects: Vec<(WindowId, aerospace_core::model::Rect)> = Vec::new();
     let mut pending_parks: Vec<(WindowId, Option<aerospace_core::model::Rect>)> = Vec::new();
+    let mut pending_hides: Vec<WindowId> = Vec::new();
     let mut unparked_shows: Vec<WindowId> = Vec::new();
-    let mut pending_scroll: Option<(
+    let mut pending_scrolls: Vec<(
         aerospace_core::model::Rect,
         Vec<ScrollAnimItem>,
         Vec<WindowId>,
         u32,
-    )> = None;
+    )> = Vec::new();
 
     for eff in effects {
         match eff {
@@ -974,7 +1051,7 @@ fn flush_effects(
                         tracked_changed = true;
                     }
                 }
-                pending_scroll = Some((viewport, anim_items, hide_after, duration_ms));
+                pending_scrolls.push((viewport, anim_items, hide_after, duration_ms));
             }
             PlatformEffect::ShowWindow { window_id } => {
                 let was_parked = parked_niri.remove(&window_id);
@@ -997,14 +1074,24 @@ fn flush_effects(
                 if let Some(ref sa) = scroll_animator {
                     sa.cancel_window(window_id);
                 }
-                if hidden_by_wm.remove(&window_id) {
-                    tracked_changed = true;
-                }
-                if parked_niri.insert(window_id) {
-                    tracked_changed = true;
-                }
                 let park_rect = is_window_in_visible_niri_workspace(state, window_id);
-                pending_parks.push((window_id, park_rect));
+                if park_rect.is_some() {
+                    if hidden_by_wm.remove(&window_id) {
+                        tracked_changed = true;
+                    }
+                    if parked_niri.insert(window_id) {
+                        tracked_changed = true;
+                    }
+                    pending_parks.push((window_id, park_rect));
+                } else {
+                    if parked_niri.remove(&window_id) {
+                        tracked_changed = true;
+                    }
+                    if hidden_by_wm.insert(window_id) {
+                        tracked_changed = true;
+                    }
+                    pending_hides.push(window_id);
+                }
             }
             PlatformEffect::FocusWindow { window_id } => {
                 deferred_focus = Some(window_id);
@@ -1061,10 +1148,9 @@ fn flush_effects(
     if !no_manage_windows {
         for wid in unparked_shows {
             let has_rect = pending_rects.iter().any(|(w, _)| *w == wid);
-            let in_scroll = pending_scroll
-                .as_ref()
-                .map(|(_, items, _, _)| items.iter().any(|i| i.window_id == wid))
-                .unwrap_or(false);
+            let in_scroll = pending_scrolls
+                .iter()
+                .any(|(_, items, _, _)| items.iter().any(|i| i.window_id == wid));
             if !has_rect && !in_scroll {
                 if let Some(rect) = state
                     .windows
@@ -1078,8 +1164,9 @@ fn flush_effects(
             }
         }
         // 1. Move newly visible windows on-screen FIRST (and on top during workspace switches)
-        //    so the incoming workspace completely covers the outgoing one before it parks.
-        let is_workspace_swap = !pending_rects.is_empty() && !pending_parks.is_empty();
+        //    so the incoming workspace completely covers the outgoing one before it hides/parks.
+        let is_workspace_swap =
+            !pending_rects.is_empty() && (!pending_parks.is_empty() || !pending_hides.is_empty());
         if !pending_rects.is_empty() {
             for wid in batch_set_window_rects(&pending_rects, is_workspace_swap) {
                 if matches!(
@@ -1090,13 +1177,18 @@ fn flush_effects(
                 }
             }
         }
-        // 2. Wait 1 VSync on workspace swap so DWM presents incoming windows before parking old.
+        // 2. Wait 1 VSync on workspace swap so DWM presents incoming windows before hiding/parking old.
         if is_workspace_swap {
             dwm_flush();
         }
-        // 3. Park outgoing windows off-screen atomically (keeping GPU surfaces warm, zero flash).
+        // 3. Park off-viewport Niri windows off-screen (keeping GPU surfaces warm for 120Hz scroll)
+        //    and genuinely SW_HIDE inactive workspace windows so edges/shadows never leak onto
+        //    external monitors.
         if !pending_parks.is_empty() {
             batch_park_windows_offscreen(&pending_parks);
+        }
+        for wid in pending_hides {
+            hide_window(wid);
         }
     }
 
@@ -1129,32 +1221,58 @@ fn flush_effects(
         );
     }
 
-    if let Some((viewport, anim_items, hide_after, duration_ms)) = pending_scroll {
-        if !no_manage_windows {
-            if let Some(ref sa) = scroll_animator {
-                tracing::debug!(
-                    "animate_scroll count={} hide={} focus={:?}",
-                    anim_items.len(),
-                    hide_after.len(),
-                    state.focus.window_id.map(|w| w.0)
-                );
-                sa.animate(
-                    viewport,
-                    anim_items,
-                    hide_after,
-                    state.focus.window_id,
-                    duration_ms,
-                );
-            } else {
-                for item in anim_items {
-                    if item.show_first {
-                        show_window(item.window_id);
-                    }
-                    let _ = set_window_rect(item.window_id, item.to);
+    if !pending_scrolls.is_empty() && !no_manage_windows {
+        let focused_mon_rect = state
+            .monitor_slot(state.focus.monitor_id)
+            .map(|m| m.info.visible_rect);
+        let chosen_idx = pending_scrolls
+            .iter()
+            .rposition(|(viewport, _, _, _)| {
+                focused_mon_rect.is_some_and(|mr| {
+                    (viewport.x - mr.x).abs() < 1.0
+                        && (viewport.y - mr.y).abs() < 1.0
+                        && (viewport.width - mr.width).abs() < 1.0
+                        && (viewport.height - mr.height).abs() < 1.0
+                })
+            })
+            .or_else(|| {
+                state.focus.window_id.and_then(|fwid| {
+                    pending_scrolls
+                        .iter()
+                        .rposition(|(_, items, _, _)| items.iter().any(|i| i.window_id == fwid))
+                })
+            })
+            .unwrap_or(pending_scrolls.len() - 1);
+
+        for (idx, (viewport, anim_items, hide_after, duration_ms)) in
+            pending_scrolls.into_iter().enumerate()
+        {
+            if idx == chosen_idx {
+                if let Some(ref sa) = scroll_animator {
+                    tracing::debug!(
+                        "animate_scroll count={} hide={} focus={:?}",
+                        anim_items.len(),
+                        hide_after.len(),
+                        state.focus.window_id.map(|w| w.0)
+                    );
+                    sa.animate(
+                        viewport,
+                        anim_items,
+                        hide_after,
+                        state.focus.window_id,
+                        duration_ms,
+                    );
+                    continue;
                 }
-                for wid in hide_after {
-                    park_window_offscreen(wid, viewport);
+            }
+            for item in anim_items {
+                if item.show_first {
+                    show_window(item.window_id);
                 }
+                let _ = set_window_rect(item.window_id, item.to);
+            }
+            for wid in hide_after {
+                park_window_offscreen(wid, viewport);
             }
         }
     }
