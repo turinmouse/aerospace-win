@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aerospace-app"
-version = "0.20.0-win.3"
+version = "0.20.0-win.4"
 dependencies = [
  "aerospace-core",
  "aerospace-engine",
@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "aerospace-core"
-version = "0.20.0-win.3"
+version = "0.20.0-win.4"
 dependencies = [
  "indexmap",
  "regex",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "aerospace-engine"
-version = "0.20.0-win.3"
+version = "0.20.0-win.4"
 dependencies = [
  "aerospace-core",
  "indexmap",
@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "aerospace-ipc"
-version = "0.20.0-win.3"
+version = "0.20.0-win.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "aerospace-win32"
-version = "0.20.0-win.3"
+version = "0.20.0-win.4"
 dependencies = [
  "aerospace-core",
  "indexmap",
