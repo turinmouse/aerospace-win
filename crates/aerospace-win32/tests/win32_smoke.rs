@@ -404,8 +404,8 @@ fn mouse_lock_clamps_points_to_focused_monitor_bounds() {
 fn workspace_bar_layout_hit_test_and_origin() {
     use aerospace_core::config::WorkspaceBarPosition;
     use aerospace_win32::workspace_bar::{
-        compute_bar_layout, compute_bar_window_origin, hit_test_bar_chips, WorkspaceBarItem,
-        WorkspaceChipState,
+        compute_bar_child_origin, compute_bar_layout, compute_bar_window_origin,
+        hit_test_bar_chips, WorkspaceBarItem, WorkspaceChipState,
     };
 
     let items = vec![
@@ -460,5 +460,18 @@ fn workspace_bar_layout_hit_test_and_origin() {
     assert_eq!(
         compute_bar_window_origin(tb, bar_w, 34, WorkspaceBarPosition::Right, 12),
         (6400 - bar_w - 12, 7)
+    );
+    assert_eq!(
+        compute_bar_child_origin(tb, bar_w, 34, WorkspaceBarPosition::Left, 8),
+        (8, 7)
+    );
+    assert_eq!(
+        compute_bar_child_origin(tb, bar_w, 34, WorkspaceBarPosition::Right, 12),
+        (3840 - bar_w - 12, 7)
+    );
+    let neg_tb = Rect::new(-469.0, -2160.0, 3840.0, 48.0);
+    assert_eq!(
+        compute_bar_child_origin(neg_tb, bar_w, 34, WorkspaceBarPosition::Left, 8),
+        (8, 7)
     );
 }
