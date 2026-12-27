@@ -1282,3 +1282,75 @@ fn update_monitors_hotplug_and_swap_preserves_distinct_monitor_workspaces() {
         "swapping monitors must not collapse both monitors' workspaces onto one monitor"
     );
 }
+
+#[test]
+fn focus_direction_navigates_between_tiled_and_floating_windows_and_respects_ignore_floating() {
+    let parsed = parse_config("config-version = 2\npersistent-workspaces = ['1']\n");
+    let mut state = WmState::new(parsed.config, None, vec![two_monitors()[0].clone()]);
+
+    // Two Chrome windows on workspace 1: side-by-side initially, then float the right one.
+    state.add_window(snap(1, "chrome", "Chrome Left"), false);
+    state.add_window(snap(2, "chrome", "Chrome Right"), false);
+    apply_layout(&mut state);
+    state.set_focus("1".into(), Some(WindowId(2)));
+    assert_eq!(run(&mut state, "layout floating").exit_code, 0);
+    apply_layout(&mut state);
+    assert_eq!(state.windows[&WindowId(2)].placement, WindowPlacement::Floating);
+    assert_eq!(state.focus.window_id, Some(WindowId(2)));
+
+    // Floating Chrome 2 sits on the right half; `focus left` switches to tiled Chrome 1.
+    assert_eq!(run(&mut state, "focus left").exit_code, 0);
+    assert_eq!(state.focus.window_id, Some(WindowId(1)));
+    // From tiled Chrome 1, `focus right` switches back to floating Chrome 2.
+    assert_eq!(run(&mut state, "focus right").exit_code, 0);
+    assert_eq!(state.focus.window_id, Some(WindowId(2)));
+
+    // Move floating Chrome 2 to an inset centered rect on top of tiled Chrome 1.
+    state.update_window_metadata(WindowId(2), None, Some(Rect::new(460.0, 220.0, 1000.0, 600.0)), None);
+    // Co-centered: any cardinal direction from floating escapes to tiled, and tiled can re-enter.
+    assert_eq!(run(&mut state, "focus up").exit_code, 0);
+    assert_eq!(state.focus.window_id, Some(WindowId(1)));
+    assert_eq!(run(&mut state, "focus down").exit_code, 0);
+    assert_eq!(state.focus.window_id, Some(WindowId(2)));
+    assert_eq!(run(&mut state, "focus left").exit_code, 0);
+    assert_eq!(state.focus.window_id, Some(WindowId(1)));
+
+    // Add a second tiled window (now tiled [1 (left), 3 (right)]) and keep floating 2 in the middle.
+    state.add_window(snap(3, "chrome", "Chrome Far Right"), false);
+    apply_layout(&mut state);
+    state.update_window_metadata(WindowId(2), None, Some(Rect::new(760.0, 220.0, 400.0, 600.0)), None);
+    state.set_focus("1".into(), Some(WindowId(1)));
+
+    // Default `focus right` visits floating 2 in between tiled 1 and tiled 3: 1 -> 2 -> 3.
+    assert_eq!(run(&mut state, "focus right").exit_code, 0);
+    assert_eq!(state.focus.window_id, Some(WindowId(2)));
+    assert_eq!(run(&mut state, "focus right").exit_code, 0);
+    assert_eq!(state.focus.window_id, Some(WindowId(3)));
+    assert_eq!(run(&mut state, "focus left").exit_code, 0);
+    assert_eq!(state.focus.window_id, Some(WindowId(2)));
+    assert_eq!(run(&mut state, "focus left").exit_code, 0);
+    assert_eq!(state.focus.window_id, Some(WindowId(1)));
+
+    // `--ignore-floating` skips floating 2 and jumps straight from tiled 1 to tiled 3.
+    assert_eq!(run(&mut state, "focus --ignore-floating right").exit_code, 0);
+    assert_eq!(state.focus.window_id, Some(WindowId(3)));
+    assert_eq!(run(&mut state, "focus --ignore-floating left").exit_code, 0);
+    assert_eq!(state.focus.window_id, Some(WindowId(1)));
+
+    // Workspace with only floating windows still navigates between them with directional focus.
+    state.set_focus("1".into(), Some(WindowId(1)));
+    assert_eq!(run(&mut state, "layout floating").exit_code, 0);
+    state.set_focus("1".into(), Some(WindowId(3)));
+    assert_eq!(run(&mut state, "layout floating").exit_code, 0);
+    apply_layout(&mut state);
+    state.update_window_metadata(WindowId(1), None, Some(Rect::new(100.0, 100.0, 400.0, 400.0)), None);
+    state.update_window_metadata(WindowId(2), None, Some(Rect::new(700.0, 100.0, 400.0, 400.0)), None);
+    state.update_window_metadata(WindowId(3), None, Some(Rect::new(700.0, 600.0, 400.0, 400.0)), None);
+    state.set_focus("1".into(), Some(WindowId(1)));
+    assert_eq!(run(&mut state, "focus right").exit_code, 0);
+    assert_eq!(state.focus.window_id, Some(WindowId(2)));
+    assert_eq!(run(&mut state, "focus down").exit_code, 0);
+    assert_eq!(state.focus.window_id, Some(WindowId(3)));
+    assert_eq!(run(&mut state, "focus up").exit_code, 0);
+    assert_eq!(state.focus.window_id, Some(WindowId(2)));
+}

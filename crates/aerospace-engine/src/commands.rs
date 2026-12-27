@@ -442,7 +442,7 @@ pub fn execute_command(state: &mut WmState, cmd: &CmdArgs, ctx: &ExecContext) ->
         ),
         CmdArgs::Focus {
             target,
-            ignore_floating: _,
+            ignore_floating,
             boundaries,
             boundaries_action,
             fail_if_fullscreen,
@@ -450,6 +450,7 @@ pub fn execute_command(state: &mut WmState, cmd: &CmdArgs, ctx: &ExecContext) ->
         } => exec_focus(
             state,
             target,
+            *ignore_floating,
             *boundaries,
             *boundaries_action,
             *fail_if_fullscreen,
@@ -663,7 +664,7 @@ pub fn execute_command(state: &mut WmState, cmd: &CmdArgs, ctx: &ExecContext) ->
                         .map(|m| m.info.rect);
                     let needs_relayout = state.window_is_in_focus_sensitive_layout(wid)
                         || state.windows.get(&wid).is_some_and(|w| {
-                            match w.last_applied_physical_rect {
+                            match w.last_applied_physical_rect.or(w.floating_rect) {
                                 None => true,
                                 Some(r) => mon_rect.is_some_and(|mr| !mr.contains(r.center())),
                             }
@@ -1307,6 +1308,7 @@ fn step_list(list: &[String], current: &str, dir: NextPrev, wrap: bool) -> Optio
 fn exec_focus(
     state: &mut WmState,
     target: &FocusTarget,
+    ignore_floating: bool,
     boundaries: FocusBoundaries,
     boundaries_action: FocusBoundariesAction,
     fail_if_fullscreen: bool,
@@ -1321,7 +1323,7 @@ fn exec_focus(
             CommandOutput::ok()
         }
         FocusTarget::DfsIndex(idx) => {
-            let leaves = state.workspace_tiled_windows_dfs(&state.focus.workspace);
+            let leaves = workspace_focus_windows_dfs(state, &state.focus.workspace, ignore_floating);
             let Some(&wid) = leaves.get(*idx as usize) else {
                 return CommandOutput::fail(format!("No window at DFS index {idx}"));
             };
@@ -1330,7 +1332,7 @@ fn exec_focus(
             CommandOutput::ok()
         }
         FocusTarget::Direction(FocusDirection::DfsNext | FocusDirection::DfsPrev) => {
-            let leaves = state.workspace_tiled_windows_dfs(&state.focus.workspace);
+            let leaves = workspace_focus_windows_dfs(state, &state.focus.workspace, ignore_floating);
             if leaves.is_empty() {
                 return CommandOutput::ok();
             }
@@ -1377,7 +1379,7 @@ fn exec_focus(
             if fail_if_fullscreen && state.windows[&cur_wid].is_fullscreen {
                 return CommandOutput::fail("Focused window is fullscreen");
             }
-            if let Some(target_wid) = find_neighbor_window(state, cur_wid, *dir) {
+            if let Some(target_wid) = find_neighbor_window(state, cur_wid, *dir, ignore_floating) {
                 let ws = state.focus.workspace.clone();
                 state.set_focus(ws, Some(target_wid));
                 return CommandOutput::ok();
@@ -1392,9 +1394,8 @@ fn exec_focus(
                     wrap,
                 ) {
                     let ws = state.monitor_slot(mon_id).unwrap().visible_workspace.clone();
-                    let snap_win = state.workspaces.get(&ws).and_then(|w| {
-                        find_leaf_snapped(state, w.root_container, dir.opposite())
-                    });
+                    let snap_win =
+                        find_workspace_snap_window(state, &ws, dir.opposite(), ignore_floating);
                     state.set_focus(ws, snap_win);
                     return CommandOutput::ok();
                 }
@@ -1405,10 +1406,10 @@ fn exec_focus(
                 FocusBoundariesAction::WrapAroundTheWorkspace
                 | FocusBoundariesAction::WrapAroundAllMonitors => {
                     let ws = state.focus.workspace.clone();
-                    if let Some(root) = state.workspaces.get(&ws).map(|w| w.root_container) {
-                        if let Some(wrapped) = find_leaf_snapped(state, root, dir.opposite()) {
-                            state.set_focus(ws, Some(wrapped));
-                        }
+                    if let Some(wrapped) =
+                        find_workspace_snap_window(state, &ws, dir.opposite(), ignore_floating)
+                    {
+                        state.set_focus(ws, Some(wrapped));
                     }
                     CommandOutput::ok()
                 }
@@ -1417,7 +1418,179 @@ fn exec_focus(
     }
 }
 
+fn workspace_focus_windows_dfs(
+    state: &WmState,
+    ws_name: &str,
+    ignore_floating: bool,
+) -> Vec<WindowId> {
+    if ignore_floating {
+        state.workspace_tiled_windows_dfs(ws_name)
+    } else {
+        state.workspace_all_windows(ws_name)
+    }
+}
+
+fn window_focus_rect(state: &WmState, wid: WindowId) -> Option<Rect> {
+    let w = state.windows.get(&wid)?;
+    w.last_applied_physical_rect.or(w.floating_rect)
+}
+
+fn directional_deltas(from: Point, to: Point, dir: CardinalDirection) -> (f64, f64) {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    match dir {
+        CardinalDirection::Left => (-dx, dy.abs()),
+        CardinalDirection::Right => (dx, dy.abs()),
+        CardinalDirection::Up => (-dy, dx.abs()),
+        CardinalDirection::Down => (dy, dx.abs()),
+    }
+}
+
+fn find_spatial_candidate(
+    state: &WmState,
+    from_center: Point,
+    candidates: &[WindowId],
+    exclude: WindowId,
+    dir: CardinalDirection,
+) -> Option<(WindowId, f64)> {
+    let mut best: Option<(WindowId, f64, f64)> = None;
+    for &cid in candidates {
+        if cid == exclude {
+            continue;
+        }
+        let Some(rect) = window_focus_rect(state, cid) else {
+            continue;
+        };
+        let (primary, perp) = directional_deltas(from_center, rect.center(), dir);
+        if primary <= 1.0 || perp > primary * 2.0 {
+            continue;
+        }
+        let score = primary + perp * 0.5;
+        if best.is_none_or(|(_, _, best_score)| score < best_score) {
+            best = Some((cid, primary, score));
+        }
+    }
+    best.map(|(wid, primary, _)| (wid, primary))
+}
+
+fn rect_protrudes_in_direction(enclosing: Rect, inner: Rect, dir: CardinalDirection) -> bool {
+    const EPS: f64 = 1.0;
+    match dir {
+        CardinalDirection::Left => enclosing.min_x() < inner.min_x() - EPS,
+        CardinalDirection::Right => enclosing.max_x() > inner.max_x() + EPS,
+        CardinalDirection::Up => enclosing.min_y() < inner.min_y() - EPS,
+        CardinalDirection::Down => enclosing.max_y() > inner.max_y() + EPS,
+    }
+}
+
+fn find_co_centered_candidate(
+    state: &WmState,
+    from_center: Point,
+    candidates: &[WindowId],
+    exclude: WindowId,
+) -> Option<WindowId> {
+    const CO_CENTER_EPS: f64 = 32.0;
+    let mut best: Option<(WindowId, f64)> = None;
+    for &cid in candidates {
+        if cid == exclude {
+            continue;
+        }
+        let Some(rect) = window_focus_rect(state, cid) else {
+            continue;
+        };
+        let c = rect.center();
+        if (c.x - from_center.x).abs() <= CO_CENTER_EPS
+            && (c.y - from_center.y).abs() <= CO_CENTER_EPS
+        {
+            let dist = from_center.distance_to(c);
+            if best.is_none_or(|(_, best_d)| dist < best_d) {
+                best = Some((cid, dist));
+            }
+        }
+    }
+    best.map(|(wid, _)| wid)
+}
+
 fn find_neighbor_window(
+    state: &WmState,
+    wid: WindowId,
+    dir: CardinalDirection,
+    ignore_floating: bool,
+) -> Option<WindowId> {
+    let w = state.windows.get(&wid)?;
+    if ignore_floating {
+        return find_tiling_neighbor(state, wid, dir);
+    }
+    let ws = state.workspaces.get(&w.workspace)?;
+    if ws.floating_windows.is_empty() {
+        return find_tiling_neighbor(state, wid, dir);
+    }
+
+    let cur_rect = window_focus_rect(state, wid);
+    match w.placement {
+        WindowPlacement::Tiled(_) => {
+            let tiling_neighbor = find_tiling_neighbor(state, wid, dir);
+            let Some(cur_r) = cur_rect else {
+                return tiling_neighbor;
+            };
+            let cur_c = cur_r.center();
+            let best_float =
+                find_spatial_candidate(state, cur_c, &ws.floating_windows, wid, dir);
+            match (tiling_neighbor, best_float) {
+                (Some(tn), Some((fw, f_primary))) => {
+                    let tn_primary = window_focus_rect(state, tn)
+                        .map(|r| directional_deltas(cur_c, r.center(), dir).0)
+                        .unwrap_or(f64::INFINITY);
+                    if f_primary < tn_primary - 1.0 {
+                        Some(fw)
+                    } else {
+                        Some(tn)
+                    }
+                }
+                (Some(tn), None) => Some(tn),
+                (None, Some((fw, _))) => Some(fw),
+                (None, None) => {
+                    find_co_centered_candidate(state, cur_c, &ws.floating_windows, wid)
+                }
+            }
+        }
+        WindowPlacement::Floating => {
+            let all_candidates = state.workspace_all_windows(&w.workspace);
+            let Some(cur_r) = cur_rect else {
+                return state.most_recent_window_in_container(ws.root_container);
+            };
+            let cur_c = cur_r.center();
+            if let Some((target, _)) =
+                find_spatial_candidate(state, cur_c, &all_candidates, wid, dir)
+            {
+                return Some(target);
+            }
+            // If no window's center lies strictly in `dir`, switch to the smallest enclosing
+            // window that visibly extends past the floating window in `dir`.
+            let enclosing = all_candidates
+                .iter()
+                .copied()
+                .filter(|&cid| cid != wid)
+                .filter_map(|cid| {
+                    let r = window_focus_rect(state, cid)?;
+                    if r.contains(cur_c) && rect_protrudes_in_direction(r, cur_r, dir) {
+                        Some((cid, r.width * r.height))
+                    } else {
+                        None
+                    }
+                })
+                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(cid, _)| cid);
+            if enclosing.is_some() {
+                return enclosing;
+            }
+            find_co_centered_candidate(state, cur_c, &all_candidates, wid)
+        }
+        WindowPlacement::Minimized(_) => None,
+    }
+}
+
+fn find_tiling_neighbor(
     state: &WmState,
     wid: WindowId,
     dir: CardinalDirection,
@@ -1449,6 +1622,46 @@ fn find_neighbor_window(
             }
             ContainerParent::WorkspaceRoot(_) => return None,
         }
+    }
+}
+
+fn find_workspace_snap_window(
+    state: &WmState,
+    ws_name: &str,
+    snap_side: CardinalDirection,
+    ignore_floating: bool,
+) -> Option<WindowId> {
+    let ws = state.workspaces.get(ws_name)?;
+    let tiled_snap = find_leaf_snapped(state, ws.root_container, snap_side);
+    if ignore_floating || ws.floating_windows.is_empty() {
+        return tiled_snap;
+    }
+    let coord_for_side = |r: Rect| match snap_side {
+        CardinalDirection::Left => -r.center().x,
+        CardinalDirection::Right => r.center().x,
+        CardinalDirection::Up => -r.center().y,
+        CardinalDirection::Down => r.center().y,
+    };
+    let float_snap = ws
+        .floating_windows
+        .iter()
+        .copied()
+        .filter_map(|wid| window_focus_rect(state, wid).map(|r| (wid, coord_for_side(r))))
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    match (tiled_snap, float_snap) {
+        (Some(tw), Some((fw, f_val))) => {
+            let t_val = window_focus_rect(state, tw)
+                .map(coord_for_side)
+                .unwrap_or(f64::NEG_INFINITY);
+            if f_val > t_val {
+                Some(fw)
+            } else {
+                Some(tw)
+            }
+        }
+        (Some(tw), None) => Some(tw),
+        (None, Some((fw, _))) => Some(fw),
+        (None, None) => ws.floating_windows.last().copied(),
     }
 }
 
@@ -1699,7 +1912,7 @@ fn exec_swap(
     };
     let ws = state.windows[&wid].workspace.clone();
     let target_wid = match dir {
-        FocusDirection::Cardinal(cdir) => find_neighbor_window(state, wid, cdir).or_else(|| {
+        FocusDirection::Cardinal(cdir) => find_tiling_neighbor(state, wid, cdir).or_else(|| {
             if wrap_around {
                 let root = state.workspaces.get(&ws)?.root_container;
                 find_leaf_snapped(state, root, cdir.opposite())
@@ -2146,8 +2359,8 @@ fn exec_layout(
                     .floating_windows
                     .push(wid);
                 let w_mut = state.windows.get_mut(&wid).unwrap();
-                if w_mut.floating_rect.is_none() {
-                    w_mut.floating_rect = w_mut.last_applied_physical_rect;
+                if let Some(cur_phys) = w_mut.last_applied_physical_rect {
+                    w_mut.floating_rect = Some(cur_phys);
                 }
                 w_mut.placement = WindowPlacement::Floating;
             }
