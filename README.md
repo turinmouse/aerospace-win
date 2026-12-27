@@ -72,6 +72,10 @@ size = 16
 opacity = 205
 ```
 
+## Versioning
+
+Starting from `v0.21.0`, `aerospace-win` is maintained independently and follows standard Semantic Versioning (`MAJOR.MINOR.PATCH`, tagged as `vX.Y.Z`) rather than tracking upstream AeroSpace's `0.20.0-win.N` suffix.
+
 ## Workspace layout
 
 - `crates/aerospace-core`: Domain types, `aerospace.toml` parser, shell lexer/parser, 45+2 command parsers, keymaps, `%`-format interpolator.
