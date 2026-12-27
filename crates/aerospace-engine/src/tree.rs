@@ -218,6 +218,7 @@ pub enum PlatformEffect {
     ShowWindow { window_id: WindowId },
     HideWindow { window_id: WindowId },
     FocusWindow { window_id: WindowId },
+    FocusEmptyWorkspace,
     CloseWindow { window_id: WindowId, quit_if_last: bool },
     MoveMouse { from: Point, to: Point },
     ExecProcess { program: String, args: Vec<String>, env: IndexMap<String, String> },
@@ -226,6 +227,12 @@ pub enum PlatformEffect {
     SetStartAtLogin(bool),
     EmitEvent(WmEvent),
     TrayStateChanged { mode: String, enabled: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingFocusCallback {
+    OnFocusChanged,
+    OnFocusedMonitorChanged,
 }
 
 pub struct WmState {
@@ -243,8 +250,9 @@ pub struct WmState {
     pub mouse_position: Point,
     pub next_detected_window_floating: Option<bool>,
     pub pending_effects: Vec<PlatformEffect>,
+    pub pending_focus_callbacks: Vec<PendingFocusCallback>,
     next_container_id: u64,
-    in_callback: bool,
+    pub in_callback: bool,
 }
 
 impl WmState {
@@ -279,6 +287,7 @@ impl WmState {
             mouse_position: raw_monitors[0].visible_rect.center(),
             next_detected_window_floating: None,
             pending_effects: Vec::new(),
+            pending_focus_callbacks: Vec::new(),
             next_container_id: 1,
             in_callback: false,
         };
@@ -401,14 +410,19 @@ impl WmState {
         name.to_string()
     }
 
+    /// A workspace is unheld when it is not force-assigned to a monitor, not currently visible
+    /// on any monitor, and contains no non-minimized windows.
+    pub fn is_workspace_unheld(&self, name: &str) -> bool {
+        self.force_assigned_monitor_id(name).is_none()
+            && !self.is_workspace_visible(name)
+            && self.is_workspace_empty(name)
+    }
+
     /// Ensures `name` exists and, if it is not held by another monitor (neither force-assigned,
     /// nor currently visible on a monitor, nor non-empty), binds it to `preferred_monitor`.
     pub fn ensure_workspace_on_monitor(&mut self, name: &str, preferred_monitor: usize) {
         self.ensure_workspace(name, Some(preferred_monitor));
-        let is_unheld = self.force_assigned_monitor_id(name).is_none()
-            && !self.is_workspace_visible(name)
-            && self.is_workspace_empty(name);
-        if is_unheld {
+        if self.is_workspace_unheld(name) {
             if let Some(ws) = self.workspaces.get_mut(name) {
                 ws.monitor_id = preferred_monitor;
             }
@@ -561,6 +575,7 @@ impl WmState {
             if let Some(ref prev) = mon.prev_visible_workspace {
                 if prev != exclude
                     && !self.is_workspace_visible(prev)
+                    && !self.is_workspace_empty(prev)
                     && self
                         .workspaces
                         .get(prev)
@@ -572,25 +587,37 @@ impl WmState {
                 }
             }
         }
-        let mut candidates: Vec<&str> = self
+        // 1. Prefer non-empty invisible workspaces already on this monitor (upstream AeroSpace).
+        let mut non_empty: Vec<&str> = self
             .workspaces
             .values()
             .filter(|w| {
                 w.monitor_id == monitor_id
                     && w.name != exclude
                     && !self.is_workspace_visible(&w.name)
+                    && !self.is_workspace_empty(&w.name)
             })
             .map(|w| w.name.as_str())
             .collect();
-        candidates.sort_by(|a, b| compare_logical(a, b));
-        if let Some(first) = candidates.first() {
+        non_empty.sort_by(|a, b| compare_logical(a, b));
+        if let Some(first) = non_empty.first() {
+            return (*first).to_string();
+        }
+        // 2. Otherwise pick an unheld workspace (any empty invisible non-force-assigned workspace).
+        let mut unheld: Vec<&str> = self
+            .workspaces
+            .values()
+            .filter(|w| w.name != exclude && self.is_workspace_unheld(&w.name))
+            .map(|w| w.name.as_str())
+            .collect();
+        unheld.sort_by(|a, b| compare_logical(a, b));
+        if let Some(first) = unheld.first() {
             return (*first).to_string();
         }
         for n in 1..1000 {
             let s = n.to_string();
             if s != exclude
                 && !self.is_workspace_visible(&s)
-                && !self.config.persistent_workspaces.contains(&s)
                 && self.force_assigned_monitor_id(&s).is_none()
                 && self.is_workspace_empty(&s)
             {
@@ -649,6 +676,8 @@ impl WmState {
         if emit_os_focus {
             if let Some(wid) = resolved_win {
                 self.pending_effects.push(PlatformEffect::FocusWindow { window_id: wid });
+            } else {
+                self.pending_effects.push(PlatformEffect::FocusEmptyWorkspace);
             }
         }
 
@@ -713,16 +742,24 @@ impl WmState {
         }
 
         if !self.in_callback {
-            self.in_callback = true;
-            if new_focus != prev_focus && !self.config.on_focus_changed.is_empty() {
-                let expr = self.config.on_focus_changed.clone();
-                let _ = crate::commands::execute_shell(self, &expr, &crate::commands::ExecContext::default());
+            if new_focus != prev_focus
+                && !self.config.on_focus_changed.is_empty()
+                && !self
+                    .pending_focus_callbacks
+                    .contains(&PendingFocusCallback::OnFocusChanged)
+            {
+                self.pending_focus_callbacks
+                    .push(PendingFocusCallback::OnFocusChanged);
             }
-            if mon_id != prev_mon && !self.config.on_focused_monitor_changed.is_empty() {
-                let expr = self.config.on_focused_monitor_changed.clone();
-                let _ = crate::commands::execute_shell(self, &expr, &crate::commands::ExecContext::default());
+            if mon_id != prev_mon
+                && !self.config.on_focused_monitor_changed.is_empty()
+                && !self
+                    .pending_focus_callbacks
+                    .contains(&PendingFocusCallback::OnFocusedMonitorChanged)
+            {
+                self.pending_focus_callbacks
+                    .push(PendingFocusCallback::OnFocusedMonitorChanged);
             }
-            self.in_callback = false;
         }
     }
 
@@ -980,63 +1017,108 @@ impl WmState {
         sort_and_number_monitors(&mut new_monitors);
         let old_slots = std::mem::take(&mut self.monitors);
 
-        let mut paired: Vec<MonitorSlot> = Vec::new();
+        // Pair new monitors to old monitors by global closest-distance first (preferring matching
+        // `is_main` on ties), so a newly plugged monitor to the left/top never steals an existing
+        // monitor's slot before that existing monitor gets a chance to match itself at distance 0.
+        let mut pairs: Vec<(f64, bool, usize, usize)> =
+            Vec::with_capacity(new_monitors.len() * old_slots.len());
+        for (ni, new_m) in new_monitors.iter().enumerate() {
+            for (oi, old_m) in old_slots.iter().enumerate() {
+                let dist = old_m.info.rect.top_left().distance_to(new_m.rect.top_left());
+                let main_mismatch = old_m.info.is_main != new_m.is_main;
+                pairs.push((dist, main_mismatch, ni, oi));
+            }
+        }
+        pairs.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+
+        let mut new_to_old: Vec<Option<usize>> = vec![None; new_monitors.len()];
         let mut used_old = vec![false; old_slots.len()];
+        for (_, _, ni, oi) in pairs {
+            if new_to_old[ni].is_none() && !used_old[oi] {
+                new_to_old[ni] = Some(oi);
+                used_old[oi] = true;
+            }
+        }
 
-        for new_m in new_monitors {
-            // Find closest unused old monitor by top-left corner distance.
-            let best_old = old_slots
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| !used_old[*i])
-                .min_by(|(_, a), (_, b)| {
-                    a.info
-                        .rect
-                        .top_left()
-                        .distance_to(new_m.rect.top_left())
-                        .partial_cmp(&b.info.rect.top_left().distance_to(new_m.rect.top_left()))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map(|(i, _)| i);
+        // Remap workspace monitor_ids atomically in one pass so monitor swaps (1 <-> 2) never
+        // collide and collapse onto one monitor.
+        let mut id_remap: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::new();
+        let mut paired: Vec<MonitorSlot> = Vec::with_capacity(new_monitors.len());
+        let mut needs_stub: Vec<usize> = Vec::new();
+        let mut seen_visible: HashSet<String> = HashSet::new();
 
-            if let Some(old_idx) = best_old {
-                used_old[old_idx] = true;
-                let old_id = old_slots[old_idx].info.id;
-                let vis = old_slots[old_idx].visible_workspace.clone();
-                let prev = old_slots[old_idx].prev_visible_workspace.clone();
-                for ws in self.workspaces.values_mut() {
-                    if ws.monitor_id == old_id {
-                        ws.monitor_id = new_m.id;
-                    }
+        for (ni, new_m) in new_monitors.into_iter().enumerate() {
+            let new_id = new_m.id;
+            if let Some(oi) = new_to_old[ni] {
+                let old_slot = &old_slots[oi];
+                id_remap.insert(old_slot.info.id, new_id);
+                let vis = old_slot.visible_workspace.clone();
+                let prev = old_slot.prev_visible_workspace.clone();
+                if !vis.is_empty() && seen_visible.insert(vis.clone()) {
+                    paired.push(MonitorSlot {
+                        info: new_m,
+                        visible_workspace: vis,
+                        prev_visible_workspace: prev,
+                    });
+                } else {
+                    paired.push(MonitorSlot {
+                        info: new_m,
+                        visible_workspace: String::new(),
+                        prev_visible_workspace: prev,
+                    });
+                    needs_stub.push(ni);
                 }
-                paired.push(MonitorSlot {
-                    info: new_m,
-                    visible_workspace: vis,
-                    prev_visible_workspace: prev,
-                });
             } else {
-                let new_id = new_m.id;
                 paired.push(MonitorSlot {
                     info: new_m,
                     visible_workspace: String::new(),
                     prev_visible_workspace: None,
                 });
-                let stub = self.pick_stub_workspace(new_id, "");
-                self.ensure_workspace(&stub, Some(new_id));
-                paired.last_mut().unwrap().visible_workspace = stub;
+                needs_stub.push(ni);
             }
         }
+
         self.monitors = paired;
 
-        // Rebind any orphaned workspaces from removed monitors onto main monitor.
-        let valid_ids: HashSet<usize> = self.monitors.iter().map(|m| m.info.id).collect();
         let main_id = self.main_monitor_id();
         for ws in self.workspaces.values_mut() {
-            if !valid_ids.contains(&ws.monitor_id) {
+            if let Some(&mapped) = id_remap.get(&ws.monitor_id) {
+                ws.monitor_id = mapped;
+            } else {
                 ws.monitor_id = main_id;
             }
         }
 
+        // Now that `self.monitors` is populated, pick a distinct stub workspace for every newly
+        // added monitor and explicitly bind its `monitor_id` to that monitor.
+        for ni in needs_stub {
+            let mon_id = self.monitors[ni].info.id;
+            let stub = self.pick_stub_workspace(mon_id, "");
+            self.ensure_workspace(&stub, Some(mon_id));
+            if let Some(ws) = self.workspaces.get_mut(&stub) {
+                ws.monitor_id = mon_id;
+            }
+            self.monitors[ni].visible_workspace = stub;
+        }
+
+        // Enforce the invariant that every monitor's visible workspace belongs to that monitor.
+        for idx in 0..self.monitors.len() {
+            let mon_id = self.monitors[idx].info.id;
+            let vis = self.monitors[idx].visible_workspace.clone();
+            if !vis.is_empty() {
+                self.ensure_workspace(&vis, Some(mon_id));
+                if let Some(ws) = self.workspaces.get_mut(&vis) {
+                    ws.monitor_id = mon_id;
+                }
+            }
+        }
+
+        let valid_ids: HashSet<usize> = self.monitors.iter().map(|m| m.info.id).collect();
         if !valid_ids.contains(&self.focus.monitor_id) {
             self.focus.monitor_id = main_id;
         }

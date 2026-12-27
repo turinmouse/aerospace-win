@@ -1,4 +1,7 @@
-use crate::tree::{ContainerId, PlatformEffect, ScrollMove, TilingChild, WindowPlacement, WmState};
+use crate::tree::{
+    ContainerId, PendingFocusCallback, PlatformEffect, ScrollMove, TilingChild, WindowPlacement,
+    WmState,
+};
 use aerospace_core::config::{NiriCenterFocused, ResolvedGaps};
 use aerospace_core::model::{Layout, MonitorInfo, Orientation, Point, Rect, WindowId};
 
@@ -83,6 +86,29 @@ pub fn apply_layout(state: &mut WmState) {
             w.last_applied_physical_rect = None;
         }
         state.pending_effects.push(PlatformEffect::HideWindow { window_id: wid });
+    }
+
+    // 3. Fire deferred focus callbacks AFTER layout has updated all physical rects, so callbacks
+    //    like `move-mouse window-force-center` see fresh geometry without re-running layout.
+    if !state.in_callback && !state.pending_focus_callbacks.is_empty() {
+        let callbacks = std::mem::take(&mut state.pending_focus_callbacks);
+        state.in_callback = true;
+        for cb in callbacks {
+            let expr = match cb {
+                PendingFocusCallback::OnFocusChanged => state.config.on_focus_changed.clone(),
+                PendingFocusCallback::OnFocusedMonitorChanged => {
+                    state.config.on_focused_monitor_changed.clone()
+                }
+            };
+            if !expr.is_empty() {
+                let _ = crate::commands::execute_shell(
+                    state,
+                    &expr,
+                    &crate::commands::ExecContext::default(),
+                );
+            }
+        }
+        state.in_callback = false;
     }
 }
 

@@ -40,6 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const WM_SYNC_BAR: u32 = WM_APP + 201;
 const WM_SHUTDOWN_BAR: u32 = WM_APP + 202;
 const WM_ENSURE_ZORDER: u32 = WM_APP + 203;
+const WM_FORCE_SYNC_BAR: u32 = WM_APP + 204;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const ZORDER_TIMER_ID: usize = 1;
 const ZORDER_INTERVAL_MS: u32 = 400;
@@ -611,6 +612,7 @@ unsafe fn ensure_bar_above_taskbar(bar_hwnd: HWND, tb_hwnd: HWND) {
 struct BarWindowState {
     hwnd: HWND,
     taskbar_hwnd: isize,
+    taskbar_rect: Rect,
     x: i32,
     y: i32,
     w: i32,
@@ -626,6 +628,7 @@ struct BarThreadState {
     shared: Arc<BarShared>,
     action_tx: Sender<TrayAction>,
     windows: HashMap<usize, BarWindowState>,
+    accent_rgb: u32,
     fg_hook: HWINEVENTHOOK,
 }
 
@@ -649,7 +652,7 @@ thread_local! {
     static BAR_STATE: RefCell<Option<BarThreadState>> = const { RefCell::new(None) };
 }
 
-unsafe fn sync_bars(ts: &mut BarThreadState) {
+unsafe fn sync_bars(ts: &mut BarThreadState, refresh_env: bool) {
     let snap = ts.shared.snapshot.lock().ok().and_then(|g| g.clone());
     let Some(snap) = snap else {
         return;
@@ -665,14 +668,35 @@ unsafe fn sync_bars(ts: &mut BarThreadState) {
         return;
     }
 
-    let taskbars = enumerate_visible_taskbars();
-    let accent_rgb = read_windows_accent_rgb();
+    if refresh_env || ts.accent_rgb == 0 {
+        ts.accent_rgb = read_windows_accent_rgb();
+    }
+    let accent_rgb = ts.accent_rgb;
+
+    let need_taskbar_scan = refresh_env
+        || snap.monitors.iter().any(|m| {
+            ts.windows.get(&m.monitor_id).is_none_or(|bw| {
+                bw.taskbar_hwnd == 0 || !IsWindow(HWND(bw.taskbar_hwnd as *mut c_void)).as_bool()
+            })
+        });
+    let scanned_taskbars = if need_taskbar_scan {
+        Some(enumerate_visible_taskbars())
+    } else {
+        None
+    };
+
     let mut active_mon_ids = Vec::with_capacity(snap.monitors.len());
 
     for mon in &snap.monitors {
         active_mon_ids.push(mon.monitor_id);
-        let Some((tb_hwnd_raw, tb_rect)) = find_taskbar_for_monitor(mon.monitor_rect, &taskbars)
-        else {
+        let tb_info = if let Some(ref taskbars) = scanned_taskbars {
+            find_taskbar_for_monitor(mon.monitor_rect, taskbars)
+        } else {
+            ts.windows
+                .get(&mon.monitor_id)
+                .map(|bw| (bw.taskbar_hwnd, bw.taskbar_rect))
+        };
+        let Some((tb_hwnd_raw, tb_rect)) = tb_info else {
             if let Some(bw) = ts.windows.get_mut(&mon.monitor_id) {
                 if bw.visible {
                     let _ = ShowWindow(bw.hwnd, SW_HIDE);
@@ -734,6 +758,7 @@ unsafe fn sync_bars(ts: &mut BarThreadState) {
             BarWindowState {
                 hwnd,
                 taskbar_hwnd: tb_hwnd_raw,
+                taskbar_rect: tb_rect,
                 x,
                 y,
                 w: bar_w,
@@ -750,6 +775,7 @@ unsafe fn sync_bars(ts: &mut BarThreadState) {
             continue;
         }
         bw.taskbar_hwnd = tb_hwnd_raw;
+        bw.taskbar_rect = tb_rect;
         bw.x = x;
         bw.y = y;
         bw.w = bar_w;
@@ -806,8 +832,10 @@ unsafe extern "system" fn bar_fg_hook_proc(
     _time: u32,
 ) {
     BAR_STATE.with(|cell| {
-        if let Some(ref ts) = *cell.borrow() {
-            ts.shared.post_wake(WM_ENSURE_ZORDER);
+        if let Ok(guard) = cell.try_borrow() {
+            if let Some(ref ts) = *guard {
+                ts.shared.post_wake(WM_ENSURE_ZORDER);
+            }
         }
     });
 }
@@ -898,18 +926,32 @@ unsafe extern "system" fn bar_wnd_proc(
             });
             LRESULT(0)
         }
-        WM_SYNC_BAR | WM_SETTINGCHANGE => {
+        WM_SYNC_BAR => {
             BAR_STATE.with(|cell| {
-                if let Some(ref mut ts) = *cell.borrow_mut() {
-                    sync_bars(ts);
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(ref mut ts) = *guard {
+                        sync_bars(ts, false);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_FORCE_SYNC_BAR | WM_SETTINGCHANGE => {
+            BAR_STATE.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(ref mut ts) = *guard {
+                        sync_bars(ts, true);
+                    }
                 }
             });
             LRESULT(0)
         }
         WM_ENSURE_ZORDER | WM_TIMER => {
             BAR_STATE.with(|cell| {
-                if let Some(ref mut ts) = *cell.borrow_mut() {
-                    ensure_all_bars_above_taskbars(ts);
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(ref mut ts) = *guard {
+                        ensure_all_bars_above_taskbars(ts);
+                    }
                 }
             });
             LRESULT(0)
@@ -990,13 +1032,14 @@ impl WorkspaceBarController {
                     shared: Arc::clone(&shared_bg),
                     action_tx,
                     windows: HashMap::new(),
+                    accent_rgb: read_windows_accent_rgb(),
                     fg_hook,
                 });
             });
 
             shared_bg.wake_hwnd.store(wake.0 as isize, Ordering::Release);
             let _ = SetTimer(wake, ZORDER_TIMER_ID, ZORDER_INTERVAL_MS, None);
-            let _ = PostMessageW(wake, WM_SYNC_BAR, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(wake, WM_FORCE_SYNC_BAR, WPARAM(0), LPARAM(0));
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
@@ -1026,7 +1069,7 @@ impl WorkspaceBarController {
         if let Ok(mut g) = self.shared.snapshot.lock() {
             *g = Some(snapshot);
         }
-        self.shared.post_wake(WM_SYNC_BAR);
+        self.shared.post_wake(WM_FORCE_SYNC_BAR);
     }
 
     pub fn shutdown(&mut self) {

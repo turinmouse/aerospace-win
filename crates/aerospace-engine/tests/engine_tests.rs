@@ -1191,3 +1191,94 @@ fn switching_or_moving_to_unheld_workspace_stays_on_current_monitor() {
     assert_eq!(run(&mut state, "workspace 1").exit_code, 0);
     assert_eq!(state.focus.monitor_id, 1);
 }
+
+#[test]
+fn empty_workspace_emits_focus_empty_and_pick_stub_prefers_non_empty() {
+    let parsed = parse_config("config-version = 2\npersistent-workspaces = ['1', '2', '3', '4']\n");
+    let mut state = WmState::new(parsed.config, None, two_monitors());
+
+    state.add_window(snap(1, "wt", "Win1"), false);
+    apply_layout(&mut state);
+    state.pending_effects.clear();
+
+    // Switching to empty ws 3 emits FocusEmptyWorkspace so OS foreground leaves previous apps.
+    assert_eq!(run(&mut state, "workspace 3").exit_code, 0);
+    assert!(
+        state
+            .pending_effects
+            .iter()
+            .any(|e| matches!(e, PlatformEffect::FocusEmptyWorkspace)),
+        "switching to an empty workspace must emit FocusEmptyWorkspace"
+    );
+
+    // On Monitor 1, ws 1 is non-empty and invisible while ws 4 is empty;
+    // pick_stub_workspace must prefer non-empty ws 1 over empty ws 4.
+    assert_eq!(state.pick_stub_workspace(1, "3"), "1");
+}
+
+#[test]
+fn update_monitors_hotplug_and_swap_preserves_distinct_monitor_workspaces() {
+    let parsed = parse_config("config-version = 2\npersistent-workspaces = ['1', '2', '3', '8']\n");
+    let laptop = MonitorInfo {
+        id: 1,
+        name: "Laptop".into(),
+        rect: Rect::new(0.0, 0.0, 2560.0, 1600.0),
+        visible_rect: Rect::new(0.0, 48.0, 2560.0, 1552.0),
+        is_main: true,
+    };
+    let external_top = MonitorInfo {
+        id: 2,
+        name: "External".into(),
+        rect: Rect::new(-469.0, -2160.0, 3840.0, 2160.0),
+        visible_rect: Rect::new(-469.0, -2112.0, 3840.0, 2112.0),
+        is_main: false,
+    };
+
+    // Start with 1 monitor (laptop only), then hotplug external monitor on top-left (becomes id=1).
+    let mut state = WmState::new(parsed.config.clone(), None, vec![laptop.clone()]);
+    state.add_window(snap(1, "wt", "Term"), false);
+    apply_layout(&mut state);
+
+    state.update_monitors(vec![laptop.clone(), external_top.clone()]);
+    assert_eq!(state.monitors.len(), 2);
+    let m0_ws = state.monitors[0].visible_workspace.clone();
+    let m1_ws = state.monitors[1].visible_workspace.clone();
+    assert_ne!(
+        m0_ws, m1_ws,
+        "hotplugged monitors must never share the same visible workspace"
+    );
+    assert_eq!(state.workspaces[&m0_ws].monitor_id, state.monitors[0].info.id);
+    assert_eq!(state.workspaces[&m1_ws].monitor_id, state.monitors[1].info.id);
+
+    // Swap two monitors' positions: neither monitor's workspaces may collapse onto the other.
+    let mut state2 = WmState::new(parsed.config, None, two_monitors());
+    state2.add_window(snap(10, "wt", "LeftWin"), false);
+    assert_eq!(run(&mut state2, "workspace 2").exit_code, 0);
+    state2.add_window(snap(20, "chrome", "RightWin"), false);
+    let swapped = vec![
+        MonitorInfo {
+            id: 1,
+            name: "Secondary LG".into(),
+            rect: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            visible_rect: Rect::new(0.0, 0.0, 1920.0, 1040.0),
+            is_main: false,
+        },
+        MonitorInfo {
+            id: 2,
+            name: "Primary Dell".into(),
+            rect: Rect::new(1920.0, 0.0, 1920.0, 1080.0),
+            visible_rect: Rect::new(1920.0, 0.0, 1920.0, 1040.0),
+            is_main: true,
+        },
+    ];
+    state2.update_monitors(swapped);
+    assert_ne!(
+        state2.monitors[0].visible_workspace,
+        state2.monitors[1].visible_workspace
+    );
+    assert_ne!(
+        state2.workspaces["1"].monitor_id,
+        state2.workspaces["2"].monitor_id,
+        "swapping monitors must not collapse both monitors' workspaces onto one monitor"
+    );
+}

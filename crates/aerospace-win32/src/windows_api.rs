@@ -1,15 +1,24 @@
 use aerospace_core::model::{Point, Rect, WindowId};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::{Mutex, OnceLock};
-use windows::core::PWSTR;
-use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::thread;
+use windows::core::{w, PWSTR};
+use windows::Win32::Foundation::{
+    BOOL, COLORREF, CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED,
     DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
     QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -18,17 +27,20 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
 };
+use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BeginDeferWindowPos, BringWindowToTop, DeferWindowPos,
-    EndDeferWindowPos, EnumWindows, FlashWindowEx, GetAncestor, GetClassNameW, GetCursorPos,
-    GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, PostMessageW, SetCursorPos, SetForegroundWindow, SetWindowPos,
-    ShowWindow, ShowWindowAsync, ASFW_ANY, FLASHWINFO, FLASHW_STOP, GA_ROOT, GWL_EXSTYLE,
-    GWL_STYLE, GW_OWNER, HWND_TOP, SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE,
-    SW_SHOWNOACTIVATE, WM_CLOSE,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_THICKFRAME,
+    AllowSetForegroundWindow, BeginDeferWindowPos, BringWindowToTop, CreateWindowExW,
+    DeferWindowPos, DefWindowProcW, DispatchMessageW, EndDeferWindowPos, EnumWindows,
+    FlashWindowEx, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    PostMessageW, RegisterClassW, SetCursorPos, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage, ASFW_ANY, FLASHWINFO, FLASHW_STOP,
+    GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_BOTTOM, HWND_TOP, LWA_ALPHA, MSG,
+    SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WM_CLOSE, WNDCLASSW,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_POPUP,
+    WS_THICKFRAME, WS_VISIBLE,
 };
 
 #[derive(Debug, Clone)]
@@ -572,6 +584,31 @@ pub fn dwm_flush() {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OsWindowLiveState {
+    pub exists: bool,
+    pub is_visible: bool,
+    pub is_iconic: bool,
+}
+
+pub fn probe_window_live_state(window_id: WindowId) -> OsWindowLiveState {
+    let hwnd = hwnd_from_id(window_id);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return OsWindowLiveState {
+                exists: false,
+                is_visible: false,
+                is_iconic: false,
+            };
+        }
+        OsWindowLiveState {
+            exists: true,
+            is_visible: IsWindowVisible(hwnd).as_bool(),
+            is_iconic: IsIconic(hwnd).as_bool(),
+        }
+    }
+}
+
 pub fn is_window_visible(window_id: WindowId) -> bool {
     let hwnd = hwnd_from_id(window_id);
     unsafe { IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() }
@@ -665,7 +702,7 @@ pub fn batch_park_windows_offscreen(items: &[(WindowId, Option<Rect>)]) {
         let mut prepared: Vec<(HWND, i32, i32, i32, i32, bool)> = Vec::with_capacity(items.len());
         for &(wid, target_rect) in items {
             let hwnd = hwnd_from_id(wid);
-            if !IsWindow(hwnd).as_bool() {
+            if !IsWindow(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
                 continue;
             }
             if IsZoomed(hwnd).as_bool() {
@@ -695,11 +732,11 @@ pub fn batch_park_windows_offscreen(items: &[(WindowId, Option<Rect>)]) {
             let mut ok = true;
             for &(hwnd, x, y, w, h, has_size) in &prepared {
                 let flags = if has_size {
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+                    SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
                 } else {
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
                 };
-                match DeferWindowPos(hdwp, hwnd, HWND(std::ptr::null_mut()), x, y, w, h, flags) {
+                match DeferWindowPos(hdwp, hwnd, HWND_BOTTOM, x, y, w, h, flags) {
                     Ok(next) => hdwp = next,
                     Err(_) => {
                         ok = false;
@@ -713,11 +750,11 @@ pub fn batch_park_windows_offscreen(items: &[(WindowId, Option<Rect>)]) {
         }
         for &(hwnd, x, y, w, h, has_size) in &prepared {
             let flags = if has_size {
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+                SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
             } else {
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
             };
-            let _ = SetWindowPos(hwnd, HWND(std::ptr::null_mut()), x, y, w, h, flags);
+            let _ = SetWindowPos(hwnd, HWND_BOTTOM, x, y, w, h, flags);
         }
     }
 }
@@ -777,17 +814,68 @@ fn stop_window_flash(hwnd: HWND) {
     }
 }
 
+thread_local! {
+    static TASKBAR_LIST: RefCell<Option<ITaskbarList>> = const { RefCell::new(None) };
+}
+
+fn with_taskbar_list(f: impl FnOnce(&ITaskbarList)) {
+    TASKBAR_LIST.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                if let Ok(tb) = CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER) {
+                    if tb.HrInit().is_ok() {
+                        *slot = Some(tb);
+                    }
+                }
+            }
+        }
+        if let Some(ref tb) = *slot {
+            f(tb);
+        }
+    });
+}
+
+/// Removes a window's button from the Windows taskbar without clearing `WS_VISIBLE` (`SW_HIDE`),
+/// keeping browser single-instance activation and DWM surfaces intact.
+pub fn taskbar_delete_tab(window_id: WindowId) {
+    let hwnd = hwnd_from_id(window_id);
+    unsafe {
+        if IsWindow(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+            with_taskbar_list(|tb| {
+                let _ = tb.DeleteTab(hwnd);
+            });
+        }
+    }
+}
+
+/// Restores a window's button on the Windows taskbar.
+pub fn taskbar_add_tab(window_id: WindowId) {
+    let hwnd = hwnd_from_id(window_id);
+    unsafe {
+        if IsWindow(hwnd).as_bool() {
+            with_taskbar_list(|tb| {
+                let _ = tb.AddTab(hwnd);
+            });
+        }
+    }
+}
+
 pub fn show_window(window_id: WindowId) {
     let hwnd = hwnd_from_id(window_id);
     unsafe {
         if IsWindow(hwnd).as_bool() {
             set_dwm_transitions_disabled(hwnd, true);
-            let cmd = if IsIconic(hwnd).as_bool() {
-                SW_SHOWMINNOACTIVE
-            } else {
-                SW_SHOWNOACTIVATE
-            };
-            let _ = ShowWindowAsync(hwnd, cmd);
+            if !IsWindowVisible(hwnd).as_bool() {
+                let cmd = if IsIconic(hwnd).as_bool() {
+                    SW_SHOWMINNOACTIVE
+                } else {
+                    SW_SHOWNOACTIVATE
+                };
+                let _ = ShowWindowAsync(hwnd, cmd);
+            }
+            taskbar_add_tab(window_id);
             stop_window_flash(hwnd);
         }
     }
@@ -799,7 +887,8 @@ pub fn hide_window(window_id: WindowId) {
         if IsWindow(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
             set_dwm_transitions_disabled(hwnd, true);
             stop_window_flash(hwnd);
-            let _ = ShowWindowAsync(hwnd, SW_HIDE);
+            batch_park_windows_offscreen(&[(window_id, None)]);
+            taskbar_delete_tab(window_id);
         }
     }
 }
@@ -813,6 +902,60 @@ pub fn restore_window_transitions(window_id: WindowId) {
     }
 }
 
+unsafe fn activate_hwnd(hwnd: HWND, bring_to_top: bool) {
+    let fg = GetForegroundWindow();
+    if fg == hwnd {
+        stop_window_flash(hwnd);
+        return;
+    }
+
+    // Send a no-op unassigned key-up event + AllowSetForegroundWindow so Windows grants
+    // foreground activation on the first attempt without triggering a red taskbar flash.
+    let dummy = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: 0,
+                dwFlags: KEYEVENTF_KEYUP,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let _ = SendInput(&[dummy], size_of::<INPUT>() as i32);
+    let _ = AllowSetForegroundWindow(ASFW_ANY);
+
+    let cur_tid = GetCurrentThreadId();
+    let fg_tid = if !fg.0.is_null() {
+        GetWindowThreadProcessId(fg, None)
+    } else {
+        0
+    };
+    let target_tid = GetWindowThreadProcessId(hwnd, None);
+
+    let attached_fg =
+        fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+    let attached_target = target_tid != 0
+        && target_tid != cur_tid
+        && target_tid != fg_tid
+        && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+    if bring_to_top {
+        let _ = BringWindowToTop(hwnd);
+    }
+    let _ = SetForegroundWindow(hwnd);
+
+    if attached_target {
+        let _ = AttachThreadInput(cur_tid, target_tid, false);
+    }
+    if attached_fg {
+        let _ = AttachThreadInput(cur_tid, fg_tid, false);
+    }
+
+    stop_window_flash(hwnd);
+}
+
 pub fn focus_window(window_id: WindowId) {
     let hwnd = hwnd_from_id(window_id);
     unsafe {
@@ -822,55 +965,86 @@ pub fn focus_window(window_id: WindowId) {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
+        activate_hwnd(hwnd, true);
+    }
+}
 
-        let fg = GetForegroundWindow();
-        if fg == hwnd {
-            stop_window_flash(hwnd);
+static EMPTY_FOCUS_SINK_HWND: AtomicIsize = AtomicIsize::new(0);
+
+unsafe extern "system" fn empty_focus_sink_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn ensure_empty_focus_sink_hwnd() -> HWND {
+    let existing = EMPTY_FOCUS_SINK_HWND.load(Ordering::Acquire);
+    if existing != 0 {
+        let hwnd = HWND(existing as *mut c_void);
+        if unsafe { IsWindow(hwnd).as_bool() } {
+            return hwnd;
+        }
+    }
+
+    let (tx, rx) = mpsc::channel::<isize>();
+    thread::spawn(move || unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let cls = WNDCLASSW {
+            lpfnWndProc: Some(empty_focus_sink_proc),
+            hInstance: hinst.into(),
+            lpszClassName: w!("AeroSpaceEmptyFocus"),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&cls);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            w!("AeroSpaceEmptyFocus"),
+            w!("AeroSpaceEmptyFocus"),
+            WS_POPUP | WS_VISIBLE,
+            offscreen_park_x(),
+            0,
+            1,
+            1,
+            HWND::default(),
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default();
+        if !hwnd.0.is_null() {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+        }
+        let raw = hwnd.0 as isize;
+        EMPTY_FOCUS_SINK_HWND.store(raw, Ordering::Release);
+        let _ = tx.send(raw);
+        if raw == 0 {
             return;
         }
-
-        // Send a no-op unassigned key-up event + AllowSetForegroundWindow so Windows grants
-        // foreground activation on the first attempt without triggering a red taskbar flash.
-        let dummy = INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(0),
-                    wScan: 0,
-                    dwFlags: KEYEVENTF_KEYUP,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        let _ = SendInput(&[dummy], size_of::<INPUT>() as i32);
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-
-        let cur_tid = GetCurrentThreadId();
-        let fg_tid = if !fg.0.is_null() {
-            GetWindowThreadProcessId(fg, None)
-        } else {
-            0
-        };
-        let target_tid = GetWindowThreadProcessId(hwnd, None);
-
-        let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-        let attached_target = target_tid != 0
-            && target_tid != cur_tid
-            && target_tid != fg_tid
-            && AttachThreadInput(cur_tid, target_tid, true).as_bool();
-
-        let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
-
-        if attached_target {
-            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
-        if attached_fg {
-            let _ = AttachThreadInput(cur_tid, fg_tid, false);
-        }
+        EMPTY_FOCUS_SINK_HWND.store(0, Ordering::Release);
+    });
 
-        stop_window_flash(hwnd);
+    let raw = rx.recv().unwrap_or(0);
+    HWND(raw as *mut c_void)
+}
+
+/// Transfers OS foreground focus to a dedicated 1x1 transparent `AeroSpaceEmptyFocus` sink window
+/// at the top of the normal Z-order when switching to an empty workspace. Unlike `Progman`,
+/// Windows returns foreground back to this sink when Start Menu or an app launcher closes,
+/// preventing involuntary bounce back to an inactive workspace's window.
+pub fn focus_empty_workspace() {
+    let sink = ensure_empty_focus_sink_hwnd();
+    unsafe {
+        if !sink.0.is_null() && IsWindow(sink).as_bool() {
+            activate_hwnd(sink, true);
+        }
     }
 }
 

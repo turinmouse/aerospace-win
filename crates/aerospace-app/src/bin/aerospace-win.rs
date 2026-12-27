@@ -39,10 +39,11 @@ use aerospace_win32::workspace_bar::{
 };
 use aerospace_win32::windows_api::{
     batch_park_windows_offscreen, batch_set_window_rects, close_window, dwm_flush,
-    ensure_window_onscreen, enumerate_windows, focus_window, get_cursor_pos,
-    get_foreground_window, get_visible_window_rect, get_window_title, hide_window, hwnd_from_id,
-    inspect_window, is_window_visible, park_window_offscreen, restore_window_transitions,
-    set_cursor_pos, set_window_rect, show_window, OsWindowInfo,
+    ensure_window_onscreen, enumerate_windows, focus_empty_workspace, focus_window,
+    get_cursor_pos, get_foreground_window, get_visible_window_rect, get_window_title,
+    hwnd_from_id, inspect_window, is_window_visible, park_window_offscreen,
+    probe_window_live_state, restore_window_transitions, set_cursor_pos, set_window_rect,
+    show_window, taskbar_delete_tab, OsWindowInfo,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -385,7 +386,6 @@ fn main() -> ExitCode {
     let mut subscribers: Vec<Subscriber> = Vec::new();
     let mut hidden_by_wm: HashSet<WindowId> = HashSet::new();
     let mut parked_niri: HashSet<WindowId> = HashSet::new();
-    let mut suppress_os_fg_until: Option<Instant> = None;
     let mut border = if !opts.no_manage_windows {
         Some(BorderController::start())
     } else {
@@ -537,10 +537,13 @@ fn main() -> ExitCode {
             DaemonMsg::Shutdown => break,
             DaemonMsg::Hotkey(ev) => {
                 tracing::debug!("hotkey mode={} binding={}", ev.mode, ev.binding_code);
+                if !opts.no_manage_windows {
+                    reconcile_os_windows(&mut state, &mut hidden_by_wm, &mut parked_niri);
+                }
                 state.mouse_position = get_cursor_pos();
                 let _ = trigger_hotkey(&mut state, &ev.mode, &ev.binding_code);
                 update_hotkey_table(&state.config, &state.active_mode, state.enabled);
-                if flush_effects(
+                flush_effects(
                     &mut state,
                     &mut subscribers,
                     &mut hidden_by_wm,
@@ -551,21 +554,12 @@ fn main() -> ExitCode {
                     &mut mouse_lock,
                     &workspace_bar,
                     opts.no_manage_windows,
-                ) && state.focus.window_id.is_none()
-                {
-                    suppress_os_fg_until = Some(Instant::now() + Duration::from_millis(400));
-                }
+                );
                 state_may_have_changed = true;
             }
             DaemonMsg::WinEvent(ev) => {
-                handle_win_event(
-                    &mut state,
-                    ev,
-                    &hidden_by_wm,
-                    &mut parked_niri,
-                    suppress_os_fg_until,
-                );
-                if flush_effects(
+                handle_win_event(&mut state, ev, &hidden_by_wm, &mut parked_niri);
+                flush_effects(
                     &mut state,
                     &mut subscribers,
                     &mut hidden_by_wm,
@@ -576,10 +570,7 @@ fn main() -> ExitCode {
                     &mut mouse_lock,
                     &workspace_bar,
                     opts.no_manage_windows,
-                ) && state.focus.window_id.is_none()
-                {
-                    suppress_os_fg_until = Some(Instant::now() + Duration::from_millis(400));
-                }
+                );
                 state_may_have_changed = true;
             }
             DaemonMsg::Tray(act) => match act {
@@ -647,14 +638,20 @@ fn main() -> ExitCode {
                         &workspace_bar,
                         opts.no_manage_windows,
                     );
-                    if !opts.no_manage_windows && !parked_niri.is_empty() {
+                    if !opts.no_manage_windows {
                         let repark: Vec<(WindowId, Option<aerospace_core::model::Rect>)> =
                             parked_niri
                                 .iter()
+                                .chain(hidden_by_wm.iter())
                                 .copied()
                                 .map(|wid| (wid, is_window_in_visible_niri_workspace(&state, wid)))
                                 .collect();
-                        batch_park_windows_offscreen(&repark);
+                        if !repark.is_empty() {
+                            batch_park_windows_offscreen(&repark);
+                        }
+                        for &wid in &hidden_by_wm {
+                            taskbar_delete_tab(wid);
+                        }
                     }
                     if let Some(ref wb) = workspace_bar {
                         wb.force_sync(build_workspace_bar_snapshot(&state));
@@ -662,11 +659,14 @@ fn main() -> ExitCode {
                     state_may_have_changed = true;
                 }
                 TrayAction::SwitchWorkspace(ws_name) => {
+                    if !opts.no_manage_windows {
+                        reconcile_os_windows(&mut state, &mut hidden_by_wm, &mut parked_niri);
+                    }
                     state.mouse_position = get_cursor_pos();
                     state.set_focus(ws_name, None);
                     state.refresh_model();
                     apply_layout(&mut state);
-                    if flush_effects(
+                    flush_effects(
                         &mut state,
                         &mut subscribers,
                         &mut hidden_by_wm,
@@ -677,10 +677,7 @@ fn main() -> ExitCode {
                         &mut mouse_lock,
                         &workspace_bar,
                         opts.no_manage_windows,
-                    ) && state.focus.window_id.is_none()
-                    {
-                        suppress_os_fg_until = Some(Instant::now() + Duration::from_millis(400));
-                    }
+                    );
                     state_may_have_changed = true;
                 }
                 TrayAction::FocusWindow(wid) => {
@@ -731,6 +728,9 @@ fn main() -> ExitCode {
                 state_may_have_changed = true;
             }
             DaemonMsg::IpcRequest { req, reply_tx } => {
+                if !opts.no_manage_windows {
+                    reconcile_os_windows(&mut state, &mut hidden_by_wm, &mut parked_niri);
+                }
                 state.mouse_position = get_cursor_pos();
                 let answer = handle_ipc_request(
                     &mut state,
@@ -740,7 +740,7 @@ fn main() -> ExitCode {
                     &tx,
                     opts.no_manage_windows,
                 );
-                if flush_effects(
+                flush_effects(
                     &mut state,
                     &mut subscribers,
                     &mut hidden_by_wm,
@@ -751,10 +751,7 @@ fn main() -> ExitCode {
                     &mut mouse_lock,
                     &workspace_bar,
                     opts.no_manage_windows,
-                ) && state.focus.window_id.is_none()
-                {
-                    suppress_os_fg_until = Some(Instant::now() + Duration::from_millis(400));
-                }
+                );
                 let _ = reply_tx.send(answer);
                 state_may_have_changed = true;
             }
@@ -858,12 +855,55 @@ fn setup_watcher(
     }
 }
 
+/// Cheap (<0.1ms) reconciliation against live Win32 state to heal dropped WinEvent hooks:
+/// prunes dead HWNDs, re-syncs drifted iconic state, and heals externally unhidden/hidden windows.
+fn reconcile_os_windows(
+    state: &mut WmState,
+    hidden_by_wm: &mut HashSet<WindowId>,
+    parked_niri: &mut HashSet<WindowId>,
+) {
+    let ids: Vec<WindowId> = state.windows.keys().copied().collect();
+    let mut dirty = false;
+    for wid in ids {
+        let live = probe_window_live_state(wid);
+        if !live.exists {
+            hidden_by_wm.remove(&wid);
+            parked_niri.remove(&wid);
+            if state.remove_window(wid) {
+                dirty = true;
+            }
+            continue;
+        }
+        let Some((is_minimized_model, is_hidden_model)) = state
+            .windows
+            .get(&wid)
+            .map(|w| (matches!(w.placement, WindowPlacement::Minimized(_)), w.is_hidden))
+        else {
+            continue;
+        };
+        if live.is_iconic != is_minimized_model {
+            state.update_window_metadata(wid, None, None, Some(live.is_iconic));
+            dirty = true;
+            continue;
+        }
+        if !is_hidden_model && !live.is_visible && !live.is_iconic && !hidden_by_wm.contains(&wid) {
+            // App hid itself to tray without delivering WinEvent::Hidden.
+            parked_niri.remove(&wid);
+            if state.remove_window(wid) {
+                dirty = true;
+            }
+        }
+    }
+    if dirty {
+        state.refresh_model();
+    }
+}
+
 fn handle_win_event(
     state: &mut WmState,
     ev: WinEvent,
     hidden_by_wm: &HashSet<WindowId>,
     parked_niri: &mut HashSet<WindowId>,
-    suppress_os_fg_until: Option<Instant>,
 ) {
     match ev {
         WinEvent::Created(wid) | WinEvent::Shown(wid) => {
@@ -893,40 +933,17 @@ fn handle_win_event(
                 return;
             }
             if let Some(w) = state.windows.get(&wid) {
-                if (!w.is_hidden || parked_niri.contains(&wid)) && state.focus.window_id != Some(wid)
-                {
+                if state.focus.window_id != Some(wid) {
                     let ws = w.workspace.clone();
-                    if state.focus.window_id.is_none() {
-                        if suppress_os_fg_until.is_some_and(|until| Instant::now() < until) {
-                            tracing::debug!(
-                                "suppressing SW_HIDE fallback foreground -> {} (ws={}) while on empty ws={}",
-                                wid.0,
-                                ws,
-                                state.focus.workspace
-                            );
-                            return;
-                        }
-                        let w_mon_id = state.workspaces.get(&ws).map(|slot| slot.monitor_id);
-                        if w_mon_id != Some(state.focus.monitor_id) {
-                            let cursor = get_cursor_pos();
-                            let cursor_on_target_mon = w_mon_id
-                                .and_then(|mid| state.monitor_slot(mid))
-                                .is_some_and(|m| m.info.rect.contains(cursor));
-                            if !cursor_on_target_mon {
-                                tracing::debug!(
-                                    "ignoring OS foreground fallback to {} (ws={}) while on empty ws={}",
-                                    wid.0,
-                                    ws,
-                                    state.focus.workspace
-                                );
-                                return;
-                            }
-                        }
-                    }
+                    let was_hidden = w.is_hidden;
                     let ws_changed = !state.is_workspace_visible(&ws);
                     tracing::debug!("os foreground changed -> {}", wid.0);
                     state.sync_os_focus(ws, wid);
-                    if ws_changed || state.window_is_in_focus_sensitive_layout(wid) {
+                    if ws_changed
+                        || was_hidden
+                        || state.window_is_in_focus_sensitive_layout(wid)
+                        || !state.pending_focus_callbacks.is_empty()
+                    {
                         apply_layout(state);
                     }
                 }
@@ -1118,7 +1135,7 @@ fn flush_effects(
     mouse_lock: &mut Option<MouseLockController>,
     workspace_bar: &Option<WorkspaceBarController>,
     no_manage_windows: bool,
-) -> bool {
+) {
     if let Some(ref mut ml) = mouse_lock {
         let focused_mon_rect = state
             .monitor_slot(state.focus.monitor_id)
@@ -1128,10 +1145,16 @@ fn flush_effects(
             focused_mon_rect,
         );
     }
+    if !no_manage_windows {
+        if let Some(ref wb) = workspace_bar {
+            wb.sync(build_workspace_bar_snapshot(state));
+        }
+    }
     let effects = state.drain_effects();
     let mut tracked_changed = false;
     let mut failed_to_tile: Vec<WindowId> = Vec::new();
     let mut deferred_focus: Option<WindowId> = None;
+    let mut deferred_focus_empty = false;
     let mut pending_rects: Vec<(WindowId, aerospace_core::model::Rect)> = Vec::new();
     let mut pending_parks: Vec<(WindowId, Option<aerospace_core::model::Rect>)> = Vec::new();
     let mut pending_hides: Vec<WindowId> = Vec::new();
@@ -1184,17 +1207,16 @@ fn flush_effects(
             }
             PlatformEffect::ShowWindow { window_id } => {
                 let was_parked = parked_niri.remove(&window_id);
+                let was_hidden = hidden_by_wm.remove(&window_id);
                 if let Some(ref sa) = scroll_animator {
                     sa.cancel_window(window_id);
                 }
-                if hidden_by_wm.remove(&window_id) || was_parked {
+                if was_hidden || was_parked {
                     tracked_changed = true;
                 }
                 if !no_manage_windows {
-                    if !is_window_visible(window_id) {
-                        show_window(window_id);
-                    }
-                    if was_parked {
+                    show_window(window_id);
+                    if was_parked || was_hidden {
                         unparked_shows.push(window_id);
                     }
                 }
@@ -1224,6 +1246,11 @@ fn flush_effects(
             }
             PlatformEffect::FocusWindow { window_id } => {
                 deferred_focus = Some(window_id);
+                deferred_focus_empty = false;
+            }
+            PlatformEffect::FocusEmptyWorkspace => {
+                deferred_focus = None;
+                deferred_focus_empty = true;
             }
             PlatformEffect::CloseWindow { window_id, .. } => {
                 if !no_manage_windows {
@@ -1292,6 +1319,12 @@ fn flush_effects(
                 }
             }
         }
+        // 0. If switching to an empty workspace, transfer OS foreground to the desktop shell
+        //    BEFORE hiding/parking outgoing windows so Windows never bounces foreground to
+        //    another monitor's window.
+        if deferred_focus_empty {
+            focus_empty_workspace();
+        }
         // 1. Move newly visible windows on-screen FIRST (and on top during workspace switches)
         //    so the incoming workspace completely covers the outgoing one before it hides/parks.
         let is_workspace_swap =
@@ -1310,17 +1343,21 @@ fn flush_effects(
         if is_workspace_swap {
             dwm_flush();
         }
-        // 3. Park off-viewport Niri windows off-screen (keeping GPU surfaces warm for 120Hz scroll)
-        //    and genuinely SW_HIDE inactive workspace windows so edges/shadows never leak onto
-        //    external monitors.
-        if !pending_parks.is_empty() {
-            batch_park_windows_offscreen(&pending_parks);
+        // 3. Park off-viewport Niri windows and inactive workspace windows atomically off-screen
+        //    past the virtual desktop (keeping WS_VISIBLE & GPU surfaces warm for zero-flash
+        //    switches and intact browser single-instance activation), and remove inactive workspace
+        //    windows from the taskbar via ITaskbarList::DeleteTab.
+        let mut all_parks: Vec<(WindowId, Option<aerospace_core::model::Rect>)> = pending_parks;
+        for &wid in &pending_hides {
+            all_parks.push((wid, None));
         }
-        for wid in &pending_hides {
-            hide_window(*wid);
+        if !all_parks.is_empty() {
+            batch_park_windows_offscreen(&all_parks);
+        }
+        for &wid in &pending_hides {
+            taskbar_delete_tab(wid);
         }
     }
-    let hid_windows = !pending_hides.is_empty();
 
     if let Some(wid) = deferred_focus {
         if !no_manage_windows {
@@ -1449,7 +1486,6 @@ fn flush_effects(
             wb.sync(build_workspace_bar_snapshot(state));
         }
     }
-    hid_windows
 }
 
 fn build_workspace_bar_snapshot(state: &WmState) -> WorkspaceBarSnapshot {
